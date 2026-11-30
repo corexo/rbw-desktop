@@ -45,12 +45,20 @@ impl TargetError {
     }
 }
 
-pub struct NativeTarget {
-    pid: i32,
-    bundle: String,
-    window: CFType,
-    field: CFType,
+#[derive(PartialEq, Eq)]
+struct Focus<E> {
+    process: RunningTarget,
+    window: E,
+    field: E,
 }
+
+#[derive(PartialEq, Eq)]
+struct RunningTarget {
+    pid: i32,
+    start: u64,
+}
+
+pub struct NativeTarget(Focus<CFType>);
 
 impl NativeTarget {
     pub fn capture() -> Result<Self, TargetError> {
@@ -58,39 +66,22 @@ impl NativeTarget {
         if !unsafe { AXIsProcessTrusted() } {
             return Err(TargetError::Permission);
         }
-        let app = NSWorkspace::sharedWorkspace()
-            .frontmostApplication()
-            .ok_or(TargetError::Unsupported)?;
-        let pid = app.processIdentifier();
-        let bundle = app
-            .bundleIdentifier()
-            .ok_or(TargetError::Unsupported)?
-            .to_string();
-        // AX roles do not authenticate browser origins. Start with a known system app
-        // in its system location, whose connection dialog uses AppKit fields.
-        if !supported_app(
-            &bundle,
-            app.bundleURL()
-                .and_then(|url| url.path())
-                .as_deref()
-                .map(|p| p.to_string())
-                .as_deref(),
-        ) {
-            return Err(TargetError::Unsupported);
-        }
-        let app = unsafe { AXUIElementCreateApplication(pid) };
-        let app = own(app).ok_or(TargetError::Unsupported)?;
+
+        let process = running_target().ok_or(TargetError::Unsupported)?;
+        let pid = process.pid;
+        let app =
+            own(unsafe { AXUIElementCreateApplication(pid) }).ok_or(TargetError::Unsupported)?;
+        set_timeout(&app).ok_or(TargetError::Unsupported)?;
         let window = element(&app, "AXFocusedWindow").ok_or(TargetError::Unsupported)?;
         let field = element(&app, "AXFocusedUIElement").ok_or(TargetError::Unsupported)?;
-        if !is_target(pid, &window, &field) {
+        if !is_target(pid, &window, &field) || running_target().as_ref() != Some(&process) {
             return Err(TargetError::Unsupported);
         }
-        Ok(Self {
-            pid,
-            bundle,
+        Ok(Self(Focus {
+            process,
             window,
             field,
-        })
+        }))
     }
 
     pub fn app_name(&self) -> &'static str {
@@ -102,15 +93,7 @@ impl NativeTarget {
             TargetError::Permission => error,
             _ => TargetError::Changed,
         })?;
-        if fresh.pid == self.pid
-            && fresh.bundle == self.bundle
-            && fresh.window == self.window
-            && fresh.field == self.field
-        {
-            Ok(())
-        } else {
-            Err(TargetError::Changed)
-        }
+        validate_focus(&self.0, &fresh.0)
     }
 
     pub fn fill(&self, value: &str) -> Result<(), TargetError> {
@@ -119,7 +102,7 @@ impl NativeTarget {
         let value = CFString::new(value);
         let status = unsafe {
             AXUIElementSetAttributeValue(
-                self.field.as_CFTypeRef(),
+                self.0.field.as_CFTypeRef(),
                 attribute.as_concrete_TypeRef(),
                 value.as_CFTypeRef(),
             )
@@ -130,6 +113,25 @@ impl NativeTarget {
             Err(TargetError::Failed)
         }
     }
+}
+
+fn validate_focus<E: PartialEq>(saved: &Focus<E>, fresh: &Focus<E>) -> Result<(), TargetError> {
+    (saved == fresh).then_some(()).ok_or(TargetError::Changed)
+}
+
+fn running_target() -> Option<RunningTarget> {
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let bundle = app.bundleIdentifier()?.to_string();
+    let path = app.bundleURL()?.path()?.to_string();
+    // AX roles do not authenticate browser origins. Require a known system
+    // app in its sealed system location, as well as native AX ancestry.
+    if !supported_app(&bundle, Some(&path)) {
+        return None;
+    }
+    Some(RunningTarget {
+        pid: app.processIdentifier(),
+        start: app.launchDate()?.timeIntervalSinceReferenceDate().to_bits(),
+    })
 }
 
 fn supported_app(bundle: &str, path: Option<&str>) -> bool {
@@ -154,7 +156,8 @@ fn attribute(element: &CFType, label: &str) -> Option<CFType> {
             &mut value,
         )
     };
-    (result == 0).then(|| own(value)).flatten()
+    let value = own(value);
+    (result == 0).then_some(value).flatten()
 }
 
 fn element(parent: &CFType, name: &str) -> Option<CFType> {
@@ -162,8 +165,13 @@ fn element(parent: &CFType, name: &str) -> Option<CFType> {
     if element.type_of() != unsafe { AXUIElementGetTypeID() } {
         return None;
     }
-    // A hung application must not hang the chooser.
-    (unsafe { AXUIElementSetMessagingTimeout(element.as_CFTypeRef(), 0.3) } == 0).then_some(element)
+    set_timeout(&element)?;
+    Some(element)
+}
+
+fn set_timeout(element: &CFType) -> Option<()> {
+    // Limit each request to an application that may be unresponsive.
+    (unsafe { AXUIElementSetMessagingTimeout(element.as_CFTypeRef(), 0.3) } == 0).then_some(())
 }
 
 fn attribute_is(element: &CFType, name: &str, expected: &str) -> bool {
@@ -267,7 +275,7 @@ unsafe extern "C" {
     fn InstallEventHandler(
         target: EventRef,
         handler: EventHandler,
-        event_count: u32,
+        event_count: usize,
         events: *const EventType,
         data: *mut c_void,
         handle: *mut EventRef,
@@ -367,7 +375,29 @@ unsafe extern "C" fn handle_hotkey(_: EventRef, event: EventRef, data: *mut c_vo
 
 #[cfg(test)]
 mod tests {
-    use super::supported_app;
+    use super::{Focus, RunningTarget, TargetError, supported_app, validate_focus};
+
+    fn fixture(pid: i32, start: u64, window: u16, field: u16) -> Focus<u16> {
+        Focus {
+            process: RunningTarget { pid, start },
+            window,
+            field,
+        }
+    }
+
+    #[test]
+    fn rejects_changed_app_process_window_or_field() {
+        let saved = fixture(10, 20, 30, 40);
+        assert_eq!(validate_focus(&saved, &fixture(10, 20, 30, 40)), Ok(()));
+        for other in [
+            fixture(11, 20, 30, 40),
+            fixture(10, 21, 30, 40),
+            fixture(10, 20, 31, 40),
+            fixture(10, 20, 30, 41),
+        ] {
+            assert_eq!(validate_focus(&saved, &other), Err(TargetError::Changed));
+        }
+    }
 
     #[test]
     fn only_system_screen_sharing_has_a_native_password_target() {

@@ -6,8 +6,13 @@ use gpui::{
 use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
 use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
 
+#[cfg(all(target_os = "macos", feature = "native-autofill"))]
+use std::time::Instant;
+
 use super::{VaultView, search_index};
 use crate::accounts::{self, Accounts, Request};
+#[cfg(all(target_os = "macos", feature = "native-autofill"))]
+use crate::autofill;
 use crate::backend;
 
 pub(super) struct Across {
@@ -15,12 +20,16 @@ pub(super) struct Across {
     visible: Vec<usize>,
     selected: usize,
     scroll: UniformListScrollHandle,
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    autofill: Option<Instant>,
     /// Dropping the old task cancels delivery when the account snapshot changes.
     _load: Task<()>,
 }
 
 impl VaultView {
     pub(super) fn load_across(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        let autofill = self.across.as_ref().and_then(|across| across.autofill);
         self.select(None, cx);
         let accounts = self.accounts.clone();
         let load = backend::request(
@@ -38,9 +47,28 @@ impl VaultView {
             visible: Vec::new(),
             selected: 0,
             scroll: UniformListScrollHandle::new(),
+            #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+            autofill,
             _load: load,
         });
         cx.notify();
+    }
+
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    pub(crate) fn show_autofill(
+        &mut self,
+        expires: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_across(cx);
+        if let Some(across) = &mut self.across {
+            across.autofill = Some(expires);
+        }
+        self.search.update(cx, |search, cx| {
+            search.set_value("", window, cx);
+            search.focus(window, cx);
+        });
     }
 
     pub(super) fn filter_across(&mut self, cx: &mut Context<Self>) {
@@ -54,14 +82,27 @@ impl VaultView {
                 .rows
                 .iter()
                 .enumerate()
-                .filter_map(|(i, row)| row.item.matches(&query).then_some(i))
+                .filter_map(|(i, row)| {
+                    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+                    if across.autofill.is_some()
+                        && row.item.summary.kind != rbw_desktop_core::ItemKind::Login
+                    {
+                        return None;
+                    }
+                    row.item.matches(&query).then_some(i)
+                })
                 .collect();
         }
         cx.notify();
     }
 
     pub(crate) fn leave_across(&mut self, cx: &mut Context<Self>) {
-        if self.across.take().is_some() {
+        if let Some(across) = self.across.take() {
+            #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+            if let Some(expires) = across.autofill {
+                autofill::cancel(expires, cx);
+            }
+            drop(across);
             self.refilter(cx);
             cx.notify();
         }
@@ -81,24 +122,55 @@ impl VaultView {
         }
     }
 
-    pub(super) fn open_selected_across(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_selected_across(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(across) = &self.across
             && let Some(index) = &across.index
             && let Some(&position) = across.visible.get(across.selected)
         {
             let row = &index.rows[position];
-            self.open_across(&row.account, &row.item.summary.id, cx);
+            self.open_across(&row.account, &row.item.summary.id, window, cx);
         }
     }
 
-    fn open_across(&self, account: &AccountId, item: &ItemId, cx: &mut Context<Self>) {
-        if Accounts::global(cx)
+    fn open_across(
+        &self,
+        account: &AccountId,
+        item: &ItemId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = Accounts::global(cx)
             .read(cx)
             .get(account)
-            .is_some_and(|owner| owner.state == LockState::Unlocked)
+            .filter(|owner| owner.state == LockState::Unlocked)
+        else {
+            return;
+        };
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        if let Some(across) = &self.across
+            && let Some(expires) = across.autofill
         {
-            cx.emit(Request::OpenItem(account.clone(), item.clone()));
+            if let Some(row) = across.index.as_ref().and_then(|index| {
+                index
+                    .rows
+                    .iter()
+                    .find(|row| row.account == *account && row.item.summary.id == *item)
+            }) && row.item.summary.kind == rbw_desktop_core::ItemKind::Login
+            {
+                autofill::choose(
+                    expires,
+                    account.clone(),
+                    item.clone(),
+                    row.item.summary.name.to_string(),
+                    account_label(owner, &self.accounts),
+                    _window,
+                    cx,
+                );
+            }
+            return;
         }
+        let _ = owner;
+        cx.emit(Request::OpenItem(account.clone(), item.clone()));
     }
 
     pub(super) fn render_across(
@@ -186,7 +258,9 @@ impl VaultView {
                                     pos == across.selected,
                                 )
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| this.open_across(&owner, &id, cx),
+                                    move |this, _, window, cx| {
+                                        this.open_across(&owner, &id, window, cx)
+                                    },
                                 )),
                             )
                         })
@@ -198,7 +272,15 @@ impl VaultView {
             .min_h_0()
             .into_any_element()
         };
-        div()
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        let destination = across.autofill.map(|expires| {
+            let text = autofill::target_name(expires, cx).map_or_else(
+                || "Return to the target field and use the shortcut, or start again.".into(),
+                |target| format!("Fill Password in {target}"),
+            );
+            div().px(px(12.)).py(px(6.)).child(text)
+        });
+        let result = div()
             .key_context("AccountSearch")
             .flex_1()
             .min_w_0()
@@ -214,8 +296,10 @@ impl VaultView {
                     .text_color(secondary)
                     .child(account_status),
             )
-            .child(body)
-            .into_any_element()
+            .child(body);
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        let result = result.children(destination);
+        result.into_any_element()
     }
 }
 

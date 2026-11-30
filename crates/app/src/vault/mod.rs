@@ -456,7 +456,7 @@ impl VaultView {
                 InputEvent::Change if this.across.is_some() => this.filter_across(cx),
                 InputEvent::Change => this.refilter(cx),
                 InputEvent::PressEnter { .. } if this.across.is_some() => {
-                    this.open_selected_across(cx)
+                    this.open_selected_across(window, cx)
                 }
                 InputEvent::PressEnter { .. } => {
                     window.focus(&this.list_focus, cx);

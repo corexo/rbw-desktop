@@ -4945,6 +4945,7 @@ dependencies = [
 name = "rbw-desktop"
 version = "0.1.0"
 dependencies = [
+ "core-foundation 0.10.1",
  "env_logger",
  "futures",
  "gpui-kit",

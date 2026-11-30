@@ -699,3 +699,19 @@ The macOS-only code is small and type-checked from Linux by
 
 Everything else, the macOS look included, is the code Linux runs and is
 checked with `RBW_DESKTOP_THEME=macos-light` / `macos-dark` screenshots.
+
+### Experimental native autofill
+
+On macOS, build and run with `cargo run --locked -p rbw-desktop --features native-autofill`. Quit any other Fastwarden instance before running the build so the shortcut goes to the test process. macOS Accessibility permission must be granted to the process that runs Fastwarden. It checks the permission without opening or changing Settings.
+
+1. In Apple's Screen Sharing app, focus a writable native password field. Press **Command–Option–Shift–F**.
+2. Select an entry in Fastwarden. Its row shows which vault owns it. Confirm the destination and choose **Prepare Autofill**.
+3. Return to the same field and press **Command–Option–Shift–F** again within 30 seconds of the first press.
+
+The experiment fills one password through macOS Accessibility. The target must be the system copy of Screen Sharing, and the window and field must pass the same checks on both presses. Browser fields, other applications, username fields and verification codes are outside this experiment. Unlock a protected entry in Fastwarden before starting this flow. The demo mode leaves the shortcut disabled. Use a disposable test vault and synthetic credentials when testing the integration manually.
+
+The automated tests use fake vaults and synthetic field identities.
+
+```sh
+cargo test --locked -p rbw-desktop --features native-autofill autofill
+```

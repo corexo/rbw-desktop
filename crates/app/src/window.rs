@@ -517,6 +517,30 @@ impl MainWindow {
         }
     }
 
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    pub fn show_autofill(
+        &mut self,
+        expires: std::time::Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The chooser only needs one unlocked account to host its view.
+        if !matches!(self.screen, Screen::Vault(_))
+            && let Some(account) = self
+                .account_list(cx)
+                .into_iter()
+                .find(|account| account.state == LockState::Unlocked)
+        {
+            self.show_account(account.id, window, cx);
+        }
+        if let Screen::Vault(view) = &self.screen {
+            view.update(cx, |vault, cx| vault.show_autofill(expires, window, cx));
+        } else {
+            crate::autofill::cancel(expires, cx);
+            alerts::toast("Unlock a Fastwarden account to use Autofill.", window, cx);
+        }
+    }
+
     /// Shows this account, in whatever state it is.
     pub fn show_account(&mut self, id: AccountId, window: &mut Window, cx: &mut Context<Self>) {
         self.choose(Some(id), cx);

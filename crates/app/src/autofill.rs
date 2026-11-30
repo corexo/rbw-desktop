@@ -1,6 +1,5 @@
 //! One-shot native password fill. The first shortcut opens the account search;
 //! the second, after confirmation, fills only the original password field.
-//! Work in progress: this module is not wired into the app.
 #[path = "autofill_macos.rs"]
 mod macos;
 
@@ -8,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::unbounded;
-use gpui::{App, AppContext as _, Global, Task, Window};
+use gpui::{App, Global, Task, Window};
 use rbw_desktop_core::{AccountId, Backend, Error, ItemContent, ItemId, LockState, Secret};
 use rbw_desktop_ui::Confirmation;
 
@@ -177,6 +176,7 @@ pub fn choose(
             }
             if let Some(pending) = &mut cx.global_mut::<Autofill>().pending {
                 pending.selection = Some(Selection { account, item });
+                window.refresh();
             }
         },
     );
@@ -234,7 +234,7 @@ fn read_password(backend: &dyn Backend, selection: &Selection) -> rbw_desktop_co
     if backend.account(&selection.account)?.state != LockState::Unlocked {
         return Err(Error::Locked);
     }
-    match item.content {
+    match item.data.content {
         ItemContent::Login(login) if !login.password.expose().is_empty() => Ok(login.password),
         _ => Err(Error::NotFound),
     }
@@ -247,5 +247,70 @@ fn notify(message: &'static str, cx: &mut App) {
         handle
             .update(cx, |_, window, cx| alerts::toast(message, window, cx))
             .ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbw_desktop_core::{FakeBackend, ItemKind};
+
+    #[test]
+    fn resolves_the_confirmed_owner_even_when_item_ids_match() {
+        let backend = FakeBackend::new();
+        let accounts = backend.accounts().unwrap();
+        let [first, second] = [&accounts[0].id, &accounts[1].id];
+        for account in [first, second] {
+            backend.unlock_now(account);
+            backend.add_logins(account, 1);
+        }
+        let left = backend.items(first).unwrap();
+        let right = backend.items(second).unwrap();
+        let duplicate = left
+            .iter()
+            .find(|a| a.kind == ItemKind::Login && right.iter().any(|b| b.id == a.id))
+            .unwrap();
+        for (account, value) in [(first, "mock-first"), (second, "mock-second")] {
+            let mut item = backend.item(account, &duplicate.id).unwrap();
+            let ItemContent::Login(login) = &mut item.data.content else {
+                panic!("expected fixture login");
+            };
+            login.password = value.into();
+            backend
+                .edit_item(account, &duplicate.id, &item.data)
+                .unwrap();
+        }
+        let selection = Selection {
+            account: second.clone(),
+            item: duplicate.id.clone(),
+        };
+        let password = read_password(&backend, &selection).unwrap();
+        assert!(password.expose() == "mock-second");
+        backend.lock(second).unwrap();
+        assert!(matches!(
+            read_password(&backend, &selection),
+            Err(Error::Locked)
+        ));
+    }
+
+    #[test]
+    fn respects_backend_reprompt() {
+        let backend = FakeBackend::new();
+        let account = backend.accounts().unwrap()[0].id.clone();
+        backend.unlock_now(&account);
+        let item = backend
+            .items(&account)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.reprompt && item.kind == ItemKind::Login)
+            .unwrap();
+        let selection = Selection {
+            account,
+            item: item.id,
+        };
+        assert!(matches!(
+            read_password(&backend, &selection),
+            Err(Error::RepromptRequired)
+        ));
     }
 }
