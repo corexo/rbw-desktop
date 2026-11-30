@@ -169,9 +169,7 @@ impl VaultView {
             )
             .track(&track)
             .on_click(cx.listener(|this, _, window, cx| {
-                this.cancel_across_code();
-                this.load_across(cx);
-                this.find(&super::Find, window, cx);
+                this.show_across(window, cx);
             }))
             .into_any_element(),
             row(IconName::Grid, "All Items".into(), Filter::All, cx),

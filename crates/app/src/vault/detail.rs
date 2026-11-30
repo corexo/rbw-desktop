@@ -263,6 +263,26 @@ fn needs_password(loaded: Option<&Load<Item>>) -> bool {
     matches!(loaded, Some(Load::Failed(Error::RepromptRequired)))
 }
 
+#[cfg(all(test, feature = "headless-tests"))]
+impl VaultView {
+    pub(crate) fn assert_search_empty_and_read_prompt(
+        &self,
+        cx: &gpui::App,
+    ) -> (gpui::EntityId, usize) {
+        assert!(
+            self.search.read(cx).value().is_empty(),
+            "typing reached the unmasked search"
+        );
+        let prompt = self
+            .detail
+            .read(cx)
+            .reprompt
+            .as_ref()
+            .expect("expected the protected item's prompt");
+        (prompt.entity_id(), prompt.read(cx).input_len(cx))
+    }
+}
+
 impl ItemDetail {
     pub fn new(account: AccountId, vault: WeakEntity<VaultView>, cx: &mut Context<Self>) -> Self {
         Self {

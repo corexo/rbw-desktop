@@ -746,6 +746,35 @@ mod tests {
     use super::*;
     use rbw_desktop_core::{Backend, FakeBackend, ItemContent};
 
+    fn test_app(fake: &std::sync::Arc<FakeBackend>) -> gpui::TestAppContext {
+        let test = gpui::TestAppContext::single();
+        test.update(|cx| {
+            rbw_desktop_ui::init(cx);
+            crate::backend::init(fake.clone(), cx);
+            crate::clipboard::init(cx);
+            crate::icons::init(cx);
+            crate::preferences::init(cx);
+            crate::vault_cache::init(cx);
+            crate::accounts::init(cx);
+            crate::vault::init(cx);
+        });
+        test
+    }
+
+    fn open_test_window(
+        test: &mut gpui::TestAppContext,
+    ) -> (Entity<MainWindow>, &mut gpui::VisualTestContext) {
+        let mut main = None;
+        let (_root, cx) = test.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainWindow::new(None, window, cx));
+            main = Some(view.clone());
+            gpui::base::Root::new(view, window, cx)
+        });
+        let main = main.unwrap();
+        cx.run_until_parked();
+        (main, cx)
+    }
+
     #[test]
     fn opening_the_second_duplicate_displays_the_second_accounts_details() {
         let fake = std::sync::Arc::new(FakeBackend::new());
@@ -770,25 +799,8 @@ mod tests {
             login.username = marker.into();
             fake.edit_item(&account.id, &item.id, &item.data).unwrap();
         }
-        let mut test = gpui::TestAppContext::single();
-        test.update(|cx| {
-            rbw_desktop_ui::init(cx);
-            crate::backend::init(fake.clone(), cx);
-            crate::clipboard::init(cx);
-            crate::icons::init(cx);
-            crate::preferences::init(cx);
-            crate::vault_cache::init(cx);
-            crate::accounts::init(cx);
-            crate::vault::init(cx);
-        });
-        let mut main = None;
-        let (_root, cx) = test.add_window_view(|window, cx| {
-            let view = cx.new(|cx| MainWindow::new(None, window, cx));
-            main = Some(view.clone());
-            gpui::base::Root::new(view, window, cx)
-        });
-        let main = main.unwrap();
-        cx.run_until_parked();
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
         cx.update(|window, cx| {
             main.update(cx, |main, cx| {
                 main.show_account(accounts[0].id.clone(), window, cx)
@@ -806,7 +818,8 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             first.update(cx, |vault, cx| {
-                vault.open_test_result(&accounts[1].id, &duplicate.id, cx)
+                vault.select_test_result(&accounts[1].id, &duplicate.id);
+                vault.open_selected_across(cx)
             })
         });
         cx.run_until_parked();
@@ -822,6 +835,70 @@ mod tests {
                 panic!("expected login")
             };
             assert_eq!(login.username, "second-owner");
+        });
+    }
+
+    #[test]
+    fn protected_cross_account_code_keeps_typed_input_in_its_prompt_during_refresh_and_find() {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        for account in fake.accounts().unwrap() {
+            fake.unlock_now(&account.id);
+        }
+        let accounts = fake.accounts().unwrap();
+        let (owner, target) = accounts
+            .iter()
+            .find_map(|owner| {
+                fake.items(&owner.id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|item| item.reprompt && item.has_code)
+                    .map(|item| (owner, item.id))
+            })
+            .unwrap();
+        let other = accounts.iter().find(|other| other.id != owner.id).unwrap();
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(other.id.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let start = cx.update(|_, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected starting vault")
+            };
+            assert_eq!(vault.read(cx).account(), &other.id);
+            vault.clone()
+        });
+        cx.update(|window, cx| start.update(cx, |vault, cx| vault.show_across(window, cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            start.update(cx, |vault, _| vault.select_test_result(&owner.id, &target))
+        });
+        cx.dispatch_action(crate::vault::CopyCode);
+        cx.run_until_parked();
+        let owner_vault = cx.update(|_, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected protected vault")
+            };
+            assert_eq!(vault.read(cx).account(), &owner.id);
+            vault.clone()
+        });
+        cx.simulate_keystrokes("a b");
+        let (prompt, size) =
+            cx.update(|_, cx| owner_vault.read(cx).assert_search_empty_and_read_prompt(cx));
+        assert_eq!(size, 2);
+        fake.lock(&other.id).unwrap();
+        cx.update(|_, cx| accounts::refresh(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(crate::secondary!("f"));
+        cx.simulate_keystrokes("c");
+        cx.update(|_, cx| {
+            assert_eq!(
+                owner_vault.read(cx).assert_search_empty_and_read_prompt(cx),
+                (prompt, 3)
+            )
         });
     }
 }
