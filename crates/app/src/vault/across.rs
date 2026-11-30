@@ -3,11 +3,11 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, ScrollStrategy,
     Styled as _, Task, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
+use rbw_desktop_core::{Account, LockState};
 use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
 
 use super::{VaultView, across_code::CodeAction, search_index};
-use crate::accounts::{self, Accounts, Request};
+use crate::accounts::{self, Accounts};
 use crate::backend;
 
 pub(super) struct Across {
@@ -93,17 +93,13 @@ impl VaultView {
 
     pub(super) fn open_selected_across(&mut self, cx: &mut Context<Self>) {
         if let Some(row) = self.selected_across_row() {
-            self.open_across(&row.account, &row.item.summary.id, cx);
+            self.open_across(row, cx);
         }
     }
 
-    fn open_across(&self, account: &AccountId, item: &ItemId, cx: &mut Context<Self>) {
-        if Accounts::global(cx)
-            .read(cx)
-            .get(account)
-            .is_some_and(|owner| owner.state == LockState::Unlocked)
-        {
-            cx.emit(Request::OpenItem(account.clone(), item.clone()));
+    fn open_across(&self, row: &search_index::SearchRow, cx: &mut Context<Self>) {
+        if let Some(request) = row.open_request(Accounts::global(cx).read(cx).list()) {
+            cx.emit(request);
         }
     }
 
@@ -129,7 +125,9 @@ impl VaultView {
                 .flex()
                 .items_center()
                 .px(px(12.))
-                .child(search_field(&self.search)),
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().child(search_field(&self.search)))
+                .children(chrome::window_buttons(chrome::Side::End, window, cx)),
             window,
             cx,
         );
@@ -155,66 +153,68 @@ impl VaultView {
             })
             .collect::<Vec<_>>()
             .join("  ·  ");
-        let body =
-            if across.index.is_none() {
-                div()
-                    .p(px(12.))
-                    .child("Loading accounts…")
-                    .into_any_element()
-            } else if across.visible.is_empty() {
-                div().p(px(12.)).child("No Results").into_any_element()
-            } else {
-                uniform_list(
-                    "all-accounts-results",
-                    across.visible.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        let Some(across) = &this.across else {
-                            return Vec::new();
-                        };
-                        let Some(index) = &across.index else {
-                            return Vec::new();
-                        };
-                        range
-                            .filter_map(|pos| {
-                                let row = index.rows.get(*across.visible.get(pos)?)?;
-                                let account = this.accounts.iter().find(|a| {
-                                    a.id == row.account && a.state == LockState::Unlocked
-                                })?;
-                                let name = account_label(account, &this.accounts);
-                                let item = &row.item.summary;
-                                let subtitle = item.subtitle.as_ref().map_or_else(
-                                    || name.clone(),
-                                    |user| format!("{user} · {name}"),
-                                );
-                                let (owner, id) = (account.id.clone(), item.id.clone());
-                                let open = list_row(
-                                    ("all-accounts-result", pos),
-                                    item.name.clone(),
-                                    Some(subtitle.into()),
-                                    pos == across.selected,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| this.open_across(&owner, &id, cx),
-                                ));
-                                let code = item
-                                    .has_code
-                                    .then(|| super::across_code::copy_button(row, &name, pos, cx));
-                                Some(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .child(div().min_w_0().flex_1().child(open))
-                                        .children(code),
-                                )
-                            })
-                            .collect()
-                    }),
-                )
-                .track_scroll(&across.scroll)
-                .flex_1()
-                .min_h_0()
+        let body = if across.index.is_none() {
+            div()
+                .p(px(12.))
+                .child("Loading accounts…")
                 .into_any_element()
-            };
+        } else if across.visible.is_empty() {
+            div().p(px(12.)).child("No Results").into_any_element()
+        } else {
+            uniform_list(
+                "all-accounts-results",
+                across.visible.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    let Some(across) = &this.across else {
+                        return Vec::new();
+                    };
+                    let Some(index) = &across.index else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|pos| {
+                            let row = index.rows.get(*across.visible.get(pos)?)?;
+                            let account = this
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == row.account && a.state == LockState::Unlocked)?;
+                            let name = account_label(account, &this.accounts);
+                            let item = &row.item.summary;
+                            let subtitle = item
+                                .subtitle
+                                .as_ref()
+                                .map_or_else(|| name.clone(), |user| format!("{user} · {name}"));
+                            let accessible = format!("{}, {subtitle}", item.name);
+                            let target = row.clone();
+                            let open = list_row(
+                                ("all-accounts-result", pos),
+                                item.name.clone(),
+                                Some(subtitle.into()),
+                                pos == across.selected,
+                            )
+                            .accessibility_label(accessible)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.open_across(&target, cx)),
+                            );
+                            let code = item
+                                .has_code
+                                .then(|| super::across_code::copy_button(row, &name, pos, cx));
+                            Some(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(div().min_w_0().flex_1().child(open))
+                                    .children(code),
+                            )
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&across.scroll)
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
+        };
         div()
             .key_context("AccountSearch")
             .flex_1()

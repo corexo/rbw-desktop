@@ -1334,6 +1334,7 @@ impl Render for VaultView {
                 .on_action(cx.listener(Self::copy_selected_across_code))
                 .on_action(cx.listener(Self::find))
                 .on_action(cx.listener(Self::clear_search))
+                .on_action(cx.listener(Self::sync))
                 .on_action(cx.listener(Self::lock))
                 .on_action(cx.listener(Self::show_generator))
                 .on_action(

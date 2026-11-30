@@ -9,6 +9,21 @@ pub(crate) struct SearchRow {
     pub item: Indexed,
 }
 
+impl SearchRow {
+    /// Resolve the selected row against the latest account state before opening it.
+    pub(super) fn open_request(&self, accounts: &[Account]) -> Option<crate::accounts::Request> {
+        accounts
+            .iter()
+            .any(|owner| owner.id == self.account && owner.state == LockState::Unlocked)
+            .then(|| {
+                crate::accounts::Request::OpenItem(
+                    self.account.clone(),
+                    self.item.summary.id.clone(),
+                )
+            })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SearchIndex {
     pub rows: Vec<SearchRow>,
@@ -73,6 +88,23 @@ mod tests {
             .map(|row| &row.account)
             .collect();
         assert_eq!(owners, [&accounts[0].id, &accounts[1].id]);
+
+        // The first account is the active vault. Opening the other matching
+        // row must send its owner along with the otherwise identical item ID.
+        let other = index
+            .rows
+            .iter()
+            .find(|row| row.account == accounts[1].id && row.item.summary.id == common.id)
+            .unwrap();
+        assert_eq!(
+            other.open_request(&accounts),
+            Some(crate::accounts::Request::OpenItem(
+                accounts[1].id.clone(),
+                common.id.clone()
+            ))
+        );
+        backend.lock(&accounts[1].id).unwrap();
+        assert_eq!(other.open_request(&backend.accounts().unwrap()), None);
     }
 
     #[test]
