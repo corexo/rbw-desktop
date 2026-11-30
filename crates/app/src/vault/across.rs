@@ -303,6 +303,25 @@ mod tests {
     use rbw_desktop_core::{Backend, FakeBackend, ItemKind};
 
     #[test]
+    fn clearing_the_combined_query_restores_hidden_matches() {
+        let backend = FakeBackend::new();
+        let accounts = backend.accounts().unwrap();
+        for account in &accounts {
+            backend.unlock_now(&account.id);
+        }
+        let accounts = backend.accounts().unwrap();
+        let index = search_index::load(&backend, &accounts);
+        let full_count = index.rows.len();
+        let mut across = Across::loading(None, Task::ready(()));
+        across.index = Some(index);
+        across.filter("grafana");
+        assert_eq!(across.visible.len(), 1);
+        across.filter("");
+        assert_eq!(across.visible.len(), full_count);
+        assert!(full_count > 1);
+    }
+
+    #[test]
     fn reloading_keeps_the_owner_of_a_selected_duplicate() {
         let backend = FakeBackend::new();
         for account in backend.accounts().unwrap() {
