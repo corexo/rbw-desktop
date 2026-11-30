@@ -81,10 +81,14 @@ impl NativeTarget {
         set_timeout(&app).ok_or(TargetError::Unsupported)?;
         let window = element(&app, "AXFocusedWindow").ok_or(TargetError::Unsupported)?;
         let field = element(&app, "AXFocusedUIElement").ok_or(TargetError::Unsupported)?;
+        if !is_target(pid, &window, &field, budget) {
+            return Err(TargetError::Unsupported);
+        }
         let peer = window_peer(&window).ok_or(TargetError::Unsupported)?;
-        if !is_target(pid, &window, &field, budget)
-            || Instant::now() >= budget
+        if !element(&app, "AXFocusedWindow").is_some_and(|active| active == window)
+            || !element(&app, "AXFocusedUIElement").is_some_and(|active| active == field)
             || running_target().as_ref() != Some(&process)
+            || Instant::now() >= budget
         {
             return Err(TargetError::Unsupported);
         }
@@ -208,7 +212,10 @@ fn visible_peer(document: &str, title: &str) -> Option<String> {
     let authority = document.strip_prefix("vnc://")?;
     let authority = authority.strip_suffix('/').unwrap_or(authority);
     let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => (host, port.parse::<u16>().ok().filter(|&p| p > 0)?),
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, port.parse::<u16>().ok().filter(|&p| p > 0)?)
+        }
+        Some(_) => return None,
         None => (authority, 5900),
     };
     if host.len() > 253
@@ -384,7 +391,7 @@ impl Hotkey {
                 (1 << 8) | (1 << 9) | (1 << 11),
                 HOTKEY_ID,
                 target,
-                0,
+                1, // kEventHotKeyExclusive
                 &mut hotkey,
             )
         };

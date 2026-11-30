@@ -151,6 +151,22 @@ mod tests {
     use rbw_desktop_core::Server;
 
     #[test]
+    fn self_hosted_labels_only_show_the_host_and_port() {
+        for (address, label) in [
+            (
+                "https://sample-user:sample-value@vault.example:8443/path?q=sample#part",
+                "vault.example:8443",
+            ),
+            ("https://vault.example?query=sample", "vault.example"),
+            ("https://[::1]:8080#sample", "[::1]:8080"),
+            ("vault.example:8443/path", "vault.example:8443"),
+            ("invalid address", "Self-hosted server"),
+        ] {
+            assert_eq!(server_name(&Server::SelfHosted(address.into())), label);
+        }
+    }
+
+    #[test]
     fn servers_by_their_host() {
         assert_eq!(server_name(&Server::BitwardenEu), "bitwarden.eu");
         assert_eq!(

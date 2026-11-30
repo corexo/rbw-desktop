@@ -8,17 +8,17 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc::unbounded;
 use gpui::{App, Global, Subscription, Task, Window};
-use rbw_desktop_core::{AccountId, Backend, Error, ItemContent, ItemId, LockState, Secret};
+use rbw_desktop_core::{Account, Backend, Error, ItemContent, ItemId, Secret};
 use rbw_desktop_ui::Confirmation;
 
-use crate::accounts::Accounts;
+use crate::accounts::{Accounts, same_unlocked_profile, with_unlocked_profile};
 use crate::{alerts, backend, window};
 
 const LIFETIME: Duration = Duration::from_secs(30);
 
 #[derive(Clone, PartialEq, Eq)]
 struct Selection {
-    account: AccountId,
+    account: Account,
     item: ItemId,
 }
 
@@ -45,7 +45,7 @@ impl Abort {
             Self::Target(error) => error.message(),
             Self::Unconfirmed => "Select and confirm an entry before autofill.",
             Self::Locked => "The source account is locked.",
-            Self::Reprompt => "Unlock this entry in Fastwarden before autofill.",
+            Self::Reprompt => "Protected entries are unavailable for Autofill.",
             Self::Unavailable => "The selected password is unavailable.",
         }
     }
@@ -171,7 +171,7 @@ struct Autofill {
 impl Global for Autofill {}
 
 struct SourceGuard {
-    account: AccountId,
+    account: Account,
     revoked: bool,
 }
 
@@ -197,10 +197,10 @@ pub fn init(cx: &mut App) {
     });
     let accounts = cx.observe(&Accounts::global(cx), |accounts, cx| {
         let accounts = accounts.read(cx);
-        let unlocked = |id| {
+        let unlocked = |expected: &Account| {
             accounts
-                .get(id)
-                .is_some_and(|owner| owner.state == LockState::Unlocked)
+                .get(&expected.id)
+                .is_some_and(|current| same_unlocked_profile(expected, current))
         };
         let state = cx.global::<Autofill>();
         let cancel_at = state
@@ -302,7 +302,7 @@ fn clear_chooser(expires: Instant, cx: &mut App) {
 
 pub fn choose(
     expires: Instant,
-    account: AccountId,
+    account: Account,
     item: ItemId,
     name: String,
     owner: String,
@@ -372,8 +372,8 @@ fn fill(delivery: Delivery<macos::NativeTarget>, cx: &mut App) {
             };
             let owner_unlocked = Accounts::global(cx)
                 .read(cx)
-                .get(&delivery.selection.account)
-                .is_some_and(|owner| owner.state == LockState::Unlocked);
+                .get(&delivery.selection.account.id)
+                .is_some_and(|current| same_unlocked_profile(&delivery.selection.account, current));
             guard.observe(owner_unlocked);
             if let Err(error) = delivery.finish(password, !guard.revoked, Instant::now) {
                 notify(error.message(), cx);
@@ -385,14 +385,13 @@ fn fill(delivery: Delivery<macos::NativeTarget>, cx: &mut App) {
 
 impl Selection {
     fn read(&self, backend: &dyn Backend) -> rbw_desktop_core::Result<Secret> {
-        if backend.account(&self.account)?.state != LockState::Unlocked {
-            return Err(Error::Locked);
-        }
-        // Do not fetch a secret until the user has confirmed and pressed the
-        // shortcut again at the verified destination. `item` enforces reprompt.
-        let item = backend.item(&self.account, &self.item)?;
-        if backend.account(&self.account)?.state != LockState::Unlocked {
-            return Err(Error::Locked);
+        // Only a confirmed request reaches here. Check owning profile before
+        // asking for an unprotected item and again before using the reply.
+        let item = with_unlocked_profile(backend, &self.account, |profile| {
+            backend.item(profile, &self.item)
+        })?;
+        if item.reprompt {
+            return Err(Error::RepromptRequired);
         }
         match item.data.content {
             ItemContent::Login(login) if !login.password.expose().is_empty() => Ok(login.password),
@@ -453,7 +452,10 @@ mod tests {
         };
         login.password = "synthetic-password".into();
         backend.edit_item(&account, &id, &item.data).unwrap();
-        let selection = Selection { account, item: id };
+        let selection = Selection {
+            account: backend.account(&account).unwrap(),
+            item: id,
+        };
         let reads = Cell::new(0);
         let writes = Cell::new(0);
         let status = Cell::new(Ok(()));
@@ -579,11 +581,14 @@ mod tests {
                 .unwrap();
         }
         let selection = Selection {
-            account: second.clone(),
+            account: backend.account(second).unwrap(),
             item: duplicate.id.clone(),
         };
         let password = selection.read(&backend).unwrap();
         assert!(password.expose() == "mock-second");
+        let mut rebound = selection.clone();
+        rebound.account.email = Some("replaced@example.invalid".into());
+        assert!(matches!(rebound.read(&backend), Err(Error::Locked)));
         backend.lock(second).unwrap();
         assert!(matches!(selection.read(&backend), Err(Error::Locked)));
     }
@@ -600,9 +605,16 @@ mod tests {
             .find(|item| item.reprompt && item.kind == ItemKind::Login)
             .unwrap();
         let selection = Selection {
-            account,
+            account: backend.account(&account).unwrap(),
             item: item.id,
         };
+        assert!(matches!(
+            selection.read(&backend),
+            Err(Error::RepromptRequired)
+        ));
+        backend
+            .unlock_item(&account, &selection.item, &FakeBackend::PASSWORD.into())
+            .unwrap();
         assert!(matches!(
             selection.read(&backend),
             Err(Error::RepromptRequired)

@@ -1,6 +1,7 @@
 //! The vault window: sidebar, item list and the selected item.
 
 mod across;
+mod across_code;
 mod context_menu;
 mod detail;
 mod editor;
@@ -110,6 +111,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", SelectNext, Some("AccountSearch > Input")),
         KeyBinding::new("up", SelectPrevious, Some("AccountSearch > Input")),
         KeyBinding::new("escape", ClearSearch, Some("AccountSearch > Input")),
+        KeyBinding::new("escape", ClearSearch, Some("AccountCode > Input")),
         KeyBinding::new("down", SelectNext, Some("VaultList")),
         KeyBinding::new("up", SelectPrevious, Some("VaultList")),
         KeyBinding::new("shift-f10", OpenContextMenu, Some("VaultList")),
@@ -271,6 +273,49 @@ fn visible(
     visible
 }
 
+/// The position to reveal in the filtered list for this snapshot.
+fn visible_position(items: &[Indexed], visible: &[usize], selected: &ItemId) -> Option<usize> {
+    visible.iter().position(|&i| {
+        items
+            .get(i)
+            .is_some_and(|item| item.summary.id == *selected)
+    })
+}
+
+/// The explicit result opened from a different view. Even when the cache
+/// contains it now, an in-flight refresh can remove it.
+#[derive(Default)]
+struct PendingReveal(Option<ItemId>);
+
+impl PendingReveal {
+    /// Remember the target and request a load if the current snapshot lacks it.
+    fn request(&mut self, items: &mut Load<Arc<Vec<Indexed>>>, selected: &ItemId) -> bool {
+        self.0 = Some(selected.clone());
+        match items {
+            Load::Loading => false,
+            Load::Ready(rows) if rows.iter().any(|row| row.summary.id == *selected) => false,
+            _ => {
+                *items = Load::Loading;
+                true
+            }
+        }
+    }
+
+    fn selection_changed(&mut self, selected: Option<&ItemId>) {
+        if self.0.as_ref() != selected {
+            self.0 = None;
+        }
+    }
+
+    fn missing_after_refresh(&mut self, items: &Load<Arc<Vec<Indexed>>>) -> bool {
+        self.0.take().is_some_and(|target| {
+            items
+                .ready()
+                .is_some_and(|rows| !rows.iter().any(|row| row.summary.id == target))
+        })
+    }
+}
+
 /// Puts the list's items, given as indices into `items`, in `order`.
 /// `items` are sorted by name already, and ties keep that order.
 fn sort(visible: &mut [usize], items: &[Indexed], order: SortOrder, recent: &[ItemId]) {
@@ -387,6 +432,7 @@ pub struct VaultView {
     /// edge of.
     drew: std::ops::Range<usize>,
     selected: Option<ItemId>,
+    pending_reveal: PendingReveal,
     /// The selection's row among `visible`, kept with them.
     selected_index: Option<usize>,
     /// Where the selection's highlight is drawn, in rows, as it slides.
@@ -458,8 +504,7 @@ impl VaultView {
             &search,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change if this.across.is_some() => this.filter_across(cx),
-                InputEvent::Change => this.refilter(cx),
+                InputEvent::Change => this.query_changed(cx),
                 InputEvent::PressEnter { .. } if this.across.is_some() => {
                     this.open_selected_across(window, cx)
                 }
@@ -500,6 +545,7 @@ impl VaultView {
             prefetched: 0..0,
             drew: 0..0,
             selected: None,
+            pending_reveal: PendingReveal::default(),
             selected_index: None,
             highlight_at: None,
             highlight_jumps: false,
@@ -586,6 +632,7 @@ impl VaultView {
         &mut self,
         account: Account,
         accounts: Vec<Account>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if account == self.account && accounts == self.accounts {
@@ -596,7 +643,7 @@ impl VaultView {
         self.account = account;
         self.accounts = accounts;
         if self.across.is_some() {
-            self.load_across(cx);
+            self.load_across(window, cx);
         }
         if synced {
             self.reload(cx);
@@ -698,7 +745,11 @@ impl VaultView {
                         this.holds = Holds::default();
                     }
                 }
-                this.refilter(cx);
+                let requested_missing = this.pending_reveal.missing_after_refresh(&this.items);
+                this.refilter_local(!requested_missing, cx);
+                if requested_missing {
+                    this.show_error(&Error::NotFound, cx);
+                }
             },
         );
     }
@@ -725,10 +776,10 @@ impl VaultView {
     /// items are known, the selection stays as it is, such as an item
     /// shown from the menu bar panel as the vault opens.
     fn refilter(&mut self, cx: &mut Context<Self>) {
-        if self.across.is_some() {
-            self.filter_across(cx);
-            return;
-        }
+        self.refilter_local(true, cx);
+    }
+
+    fn refilter_local(&mut self, select_first: bool, cx: &mut Context<Self>) {
         let query = self.query(cx);
         let order = Prefs::global(cx).read(cx).get().sort;
         self.sorted_by = order;
@@ -742,6 +793,12 @@ impl VaultView {
         self.prefetched = 0..0;
         self.highlight_jumps = true;
         self.locate_selected();
+        // These indices belong to the new local snapshot even while the combined
+        // search is open. Leave its independent selection and the hidden detail alone.
+        if self.across.is_some() {
+            cx.notify();
+            return;
+        }
         match self.selected_index {
             Some(index) => {
                 self.list_scroll
@@ -751,10 +808,11 @@ impl VaultView {
                         .update(cx, |detail, cx| detail.set_summary(item, cx));
                 }
             }
-            None => {
+            None if select_first => {
                 let first = self.item_at(0).map(|item| item.id.clone());
                 self.select(first, cx);
             }
+            None => self.select(None, cx),
         }
         cx.notify();
     }
@@ -845,6 +903,7 @@ impl VaultView {
     /// Selects an item; `by_pointer` when it was clicked, which counts as
     /// using it.
     fn select_by(&mut self, item: Option<ItemId>, by_pointer: bool, cx: &mut Context<Self>) {
+        self.pending_reveal.selection_changed(item.as_ref());
         if by_pointer && let Some(item) = &item {
             recent::used(&self.account.id, item, cx);
         }
@@ -889,7 +948,7 @@ impl VaultView {
         self.selected_index = self
             .selected
             .as_ref()
-            .and_then(|selected| self.visible_items().position(|item| &item.id == selected));
+            .and_then(|selected| visible_position(self.items.ready()?, &self.visible, selected));
     }
 
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
@@ -918,8 +977,21 @@ impl VaultView {
     }
 
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.code_prompt() {
+            window.focus(&prompt.focus_handle(cx), cx);
+            return;
+        }
         self.search
             .update(cx, |search, cx| search.focus(window, cx));
+    }
+
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        if self.across.is_some() {
+            self.cancel_across_code();
+            self.filter_across(cx);
+        } else {
+            self.refilter(cx);
+        }
     }
 
     /// Escape: empties the search, showing every item again with the
@@ -937,7 +1009,7 @@ impl VaultView {
         } else {
             self.search
                 .update(cx, |search, cx| search.set_value("", window, cx));
-            self.refilter(cx);
+            self.query_changed(cx);
         }
     }
 
@@ -1036,6 +1108,11 @@ impl VaultView {
         self.filter = Filter::All;
         self.only = Only::default();
         window.focus(&self.list_focus, cx);
+        if self.pending_reveal.request(&mut self.items, &item) {
+            self.visible.clear();
+            self.selected_index = None;
+            self.reload(cx);
+        }
         self.select_by(Some(item), true, cx);
         self.refilter(cx);
         if let Some(index) = self.selected_index() {
@@ -1071,6 +1148,7 @@ impl VaultView {
         if self.locking {
             return;
         }
+        self.cancel_across_code();
         self.locking = true;
         #[cfg(all(target_os = "macos", feature = "native-autofill"))]
         self.dismiss_autofill(cx);
@@ -1327,7 +1405,9 @@ impl AccountMenu for VaultView {
 
 impl Focusable for VaultView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.across.is_some() {
+        if let Some(prompt) = self.code_prompt() {
+            prompt.focus_handle(cx)
+        } else if self.across.is_some() {
             self.search.focus_handle(cx)
         } else {
             self.list_focus.clone()
@@ -1341,8 +1421,10 @@ impl Render for VaultView {
         if self.across.is_some() {
             return div()
                 .key_context(CONTEXT)
+                .on_action(cx.listener(Self::copy_selected_across_code))
                 .on_action(cx.listener(Self::find))
                 .on_action(cx.listener(Self::clear_search))
+                .on_action(cx.listener(Self::sync))
                 .on_action(cx.listener(Self::lock))
                 .on_action(cx.listener(Self::show_generator))
                 .on_action(
@@ -1408,7 +1490,7 @@ impl Render for VaultView {
 mod tests {
     use super::*;
 
-    fn item(name: &str, kind: ItemKind) -> ItemSummary {
+    pub(super) fn item(name: &str, kind: ItemKind) -> ItemSummary {
         ItemSummary {
             id: ItemId(name.to_lowercase()),
             kind,
@@ -1423,6 +1505,80 @@ mod tests {
             editable: true,
             modified: None,
         }
+    }
+
+    #[test]
+    fn opening_a_new_search_hit_waits_for_a_snapshot_that_contains_it() {
+        let older = item("Cached login", ItemKind::Login);
+        let target = item("New login", ItemKind::Login);
+        let mut reveal = PendingReveal::default();
+        let mut items = Load::Ready(Arc::new(index(vec![older.clone()])));
+        assert!(reveal.request(&mut items, &target.id));
+        assert!(matches!(items, Load::Loading));
+        assert!(!reveal.request(&mut items, &target.id));
+
+        items = Load::Ready(Arc::new(index(vec![older, target.clone()])));
+        assert!(!reveal.missing_after_refresh(&items));
+        let items = items.ready().unwrap();
+        let rows = visible(
+            items,
+            &Filter::All,
+            Only::default(),
+            "",
+            SortOrder::Name,
+            &[],
+        );
+        let position = visible_position(items, &rows, &target.id).unwrap();
+        assert_eq!(items[rows[position]].summary.id, target.id);
+    }
+
+    #[test]
+    fn a_cached_hit_removed_by_an_in_flight_refresh_cannot_fall_back_to_another_item() {
+        let survivor = item("Cached login", ItemKind::Login);
+        let target = item("Selected login", ItemKind::Login);
+        let mut items = Load::Ready(Arc::new(index(vec![survivor.clone(), target.clone()])));
+        let mut reveal = PendingReveal::default();
+        assert!(!reveal.request(&mut items, &target.id));
+        reveal.selection_changed(Some(&target.id));
+        items = Load::Ready(Arc::new(index(vec![survivor])));
+        assert!(reveal.missing_after_refresh(&items));
+        assert!(!reveal.missing_after_refresh(&items));
+    }
+
+    #[test]
+    fn moving_to_another_item_cancels_the_pending_reveal() {
+        let target = item("Former selection", ItemKind::Login);
+        let other = item("Current selection", ItemKind::Login);
+        let mut items = Load::Ready(Arc::new(index(vec![other.clone(), target.clone()])));
+        let mut reveal = PendingReveal::default();
+        reveal.request(&mut items, &target.id);
+        reveal.selection_changed(Some(&other.id));
+        items = Load::Ready(Arc::new(index(vec![other])));
+        assert!(!reveal.missing_after_refresh(&items));
+    }
+
+    #[test]
+    fn revealing_a_surviving_item_uses_the_refreshed_local_rows() {
+        let survivor = item("Zulu", ItemKind::Login);
+        let mut items = index(vec![item("Alpha", ItemKind::Login), survivor.clone()]);
+        let rows = |items: &[Indexed]| {
+            visible(
+                items,
+                &Filter::All,
+                Only::default(),
+                "zulu",
+                SortOrder::Name,
+                &[],
+            )
+        };
+        let previous = rows(&items);
+        assert_eq!(previous, [1]);
+        items.remove(0);
+        // A combined-search result may be opened as the local reload completes.
+        assert_eq!(visible_position(&items, &previous, &survivor.id), None);
+        let refreshed = rows(&items);
+        assert_eq!(refreshed, [0]);
+        assert_eq!(visible_position(&items, &refreshed, &survivor.id), Some(0));
     }
 
     #[test]

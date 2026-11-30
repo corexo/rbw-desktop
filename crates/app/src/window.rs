@@ -419,7 +419,9 @@ impl MainWindow {
                 });
             }
             Screen::Vault(vault) => {
-                vault.update(cx, |vault, cx| vault.set_account(account, accounts, cx));
+                vault.update(cx, |vault, cx| {
+                    vault.set_account(account, accounts, window, cx)
+                });
             }
             Screen::SignIn(sign_in) => {
                 sign_in.update(cx, |sign_in, cx| sign_in.set_accounts(accounts, cx));
@@ -603,6 +605,9 @@ impl MainWindow {
             vault.update(cx, |vault, cx| vault.dismiss_autofill(cx));
         }
         let old = std::mem::replace(&mut self.screen, screen);
+        if let Screen::Vault(view) = &old {
+            view.update(cx, |vault, _| vault.cancel_across_code());
+        }
         self.leaving = match old {
             Screen::Vault(_) if closes_vault => None,
             old => old.view(),
