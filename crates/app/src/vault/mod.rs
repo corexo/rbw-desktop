@@ -280,6 +280,18 @@ fn visible_position(items: &[Indexed], visible: &[usize], selected: &ItemId) -> 
     })
 }
 
+/// A hit from another view can be newer than this vault's cached snapshot.
+fn reload_for_reveal(items: &mut Load<Arc<Vec<Indexed>>>, selected: &ItemId) -> bool {
+    match items {
+        Load::Loading => false,
+        Load::Ready(rows) if rows.iter().any(|row| row.summary.id == *selected) => false,
+        _ => {
+            *items = Load::Loading;
+            true
+        }
+    }
+}
+
 /// Puts the list's items, given as indices into `items`, in `order`.
 /// `items` are sorted by name already, and ties keep that order.
 fn sort(visible: &mut [usize], items: &[Indexed], order: SortOrder, recent: &[ItemId]) {
@@ -651,6 +663,10 @@ impl VaultView {
                 })
             },
             |this, result, cx| {
+                // A selected ID on a loading list was requested explicitly. If it
+                // has disappeared from the fresh result, leave the detail empty.
+                let awaiting_selection =
+                    matches!(this.items, Load::Loading) && this.selected.is_some();
                 match result {
                     Ok(loaded) => {
                         if let Some(icons) = loaded.icons {
@@ -701,7 +717,16 @@ impl VaultView {
                         this.holds = Holds::default();
                     }
                 }
-                this.refilter(cx);
+                let requested_missing = awaiting_selection
+                    && this.items.ready().is_some()
+                    && this
+                        .selected
+                        .as_ref()
+                        .is_some_and(|id| this.summary(id).is_none());
+                this.refilter_local(!requested_missing, cx);
+                if requested_missing {
+                    this.show_error(&Error::NotFound, cx);
+                }
             },
         );
     }
@@ -728,6 +753,10 @@ impl VaultView {
     /// items are known, the selection stays as it is, such as an item
     /// shown from the menu bar panel as the vault opens.
     fn refilter(&mut self, cx: &mut Context<Self>) {
+        self.refilter_local(true, cx);
+    }
+
+    fn refilter_local(&mut self, select_first: bool, cx: &mut Context<Self>) {
         let query = self.query(cx);
         let order = Prefs::global(cx).read(cx).get().sort;
         self.sorted_by = order;
@@ -756,10 +785,11 @@ impl VaultView {
                         .update(cx, |detail, cx| detail.set_summary(item, cx));
                 }
             }
-            None => {
+            None if select_first => {
                 let first = self.item_at(0).map(|item| item.id.clone());
                 self.select(first, cx);
             }
+            None => self.select(None, cx),
         }
         cx.notify();
     }
@@ -1043,6 +1073,11 @@ impl VaultView {
         self.filter = Filter::All;
         self.only = Only::default();
         window.focus(&self.list_focus, cx);
+        if reload_for_reveal(&mut self.items, &item) {
+            self.visible.clear();
+            self.selected_index = None;
+            self.reload(cx);
+        }
         self.select_by(Some(item), true, cx);
         self.refilter(cx);
         if let Some(index) = self.selected_index() {
@@ -1429,6 +1464,30 @@ mod tests {
             editable: true,
             modified: None,
         }
+    }
+
+    #[test]
+    fn opening_a_new_search_hit_waits_for_a_snapshot_that_contains_it() {
+        let older = item("Cached login", ItemKind::Login);
+        let target = item("New login", ItemKind::Login);
+        let mut items = Load::Ready(Arc::new(index(vec![older.clone()])));
+        assert!(reload_for_reveal(&mut items, &target.id));
+        assert!(matches!(items, Load::Loading));
+        assert!(!reload_for_reveal(&mut items, &target.id));
+
+        items = Load::Ready(Arc::new(index(vec![older, target.clone()])));
+        assert!(!reload_for_reveal(&mut items, &target.id));
+        let items = items.ready().unwrap();
+        let rows = visible(
+            items,
+            &Filter::All,
+            Only::default(),
+            "",
+            SortOrder::Name,
+            &[],
+        );
+        let position = visible_position(items, &rows, &target.id).unwrap();
+        assert_eq!(items[rows[position]].summary.id, target.id);
     }
 
     #[test]

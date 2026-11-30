@@ -322,9 +322,17 @@ pub(crate) fn server_name(server: &Server) -> String {
     match server {
         Server::BitwardenCom => "bitwarden.com".to_string(),
         Server::BitwardenEu => "bitwarden.eu".to_string(),
-        Server::SelfHosted(url) => {
-            let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-            rest.split('/').next().unwrap_or(rest).to_string()
+        Server::SelfHosted(address) => {
+            let parsed = if address.contains("://") {
+                url::Url::parse(address)
+            } else {
+                url::Url::parse(&format!("https://{address}"))
+            };
+            parsed
+                .ok()
+                .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+                .map(|url| url[url::Position::BeforeHost..url::Position::AfterPort].to_owned())
+                .unwrap_or_else(|| "Self-hosted server".into())
         }
     }
 }
