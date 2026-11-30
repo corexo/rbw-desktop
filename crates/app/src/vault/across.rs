@@ -3,11 +3,11 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, ScrollStrategy,
     Styled as _, Task, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
+use rbw_desktop_core::{Account, LockState};
 use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
 
 use super::{VaultView, search_index};
-use crate::accounts::{self, Accounts, Request};
+use crate::accounts::{self, Accounts};
 use crate::backend;
 
 pub(super) struct Across {
@@ -87,17 +87,13 @@ impl VaultView {
             && let Some(&position) = across.visible.get(across.selected)
         {
             let row = &index.rows[position];
-            self.open_across(&row.account, &row.item.summary.id, cx);
+            self.open_across(row, cx);
         }
     }
 
-    fn open_across(&self, account: &AccountId, item: &ItemId, cx: &mut Context<Self>) {
-        if Accounts::global(cx)
-            .read(cx)
-            .get(account)
-            .is_some_and(|owner| owner.state == LockState::Unlocked)
-        {
-            cx.emit(Request::OpenItem(account.clone(), item.clone()));
+    fn open_across(&self, row: &search_index::SearchRow, cx: &mut Context<Self>) {
+        if let Some(request) = row.open_request(Accounts::global(cx).read(cx).list()) {
+            cx.emit(request);
         }
     }
 
@@ -120,7 +116,9 @@ impl VaultView {
                 .flex()
                 .items_center()
                 .px(px(12.))
-                .child(search_field(&self.search)),
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().child(search_field(&self.search)))
+                .children(chrome::window_buttons(chrome::Side::End, window, cx)),
             window,
             cx,
         );
@@ -177,7 +175,10 @@ impl VaultView {
                                 .subtitle
                                 .as_ref()
                                 .map_or_else(|| name.clone(), |user| format!("{user} · {name}"));
-                            let (owner, id) = (account.id.clone(), item.id.clone());
+                            let accessible = format!("{}, {subtitle}", item.name);
+                            let target = row.clone();
+                            let open =
+                                cx.listener(move |view, _, _, cx| view.open_across(&target, cx));
                             Some(
                                 list_row(
                                     ("all-accounts-result", pos),
@@ -185,9 +186,8 @@ impl VaultView {
                                     Some(subtitle.into()),
                                     pos == across.selected,
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| this.open_across(&owner, &id, cx),
-                                )),
+                                .accessibility_label(accessible)
+                                .on_click(open),
                             )
                         })
                         .collect()

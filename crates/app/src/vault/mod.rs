@@ -1330,6 +1330,7 @@ impl Render for VaultView {
                 .key_context(CONTEXT)
                 .on_action(cx.listener(Self::find))
                 .on_action(cx.listener(Self::clear_search))
+                .on_action(cx.listener(Self::sync))
                 .on_action(cx.listener(Self::lock))
                 .on_action(cx.listener(Self::show_generator))
                 .on_action(
