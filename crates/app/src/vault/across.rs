@@ -83,7 +83,7 @@ impl VaultView {
                 let query = this.query(cx);
                 if let Some(across) = &mut this.across {
                     if let Ok(index) = &result {
-                        across.action.validate_prompt(index, cx);
+                        across.action.validate(index);
                     }
                     across.index = result.ok();
                     across.filter(&query);
@@ -312,7 +312,7 @@ mod tests {
         let accounts = backend.accounts().unwrap();
         let index = search_index::load(&backend, &accounts);
         let full_count = index.rows.len();
-        let mut across = Across::loading(None, Task::ready(()));
+        let mut across = Across::loading(None, Task::ready(()), CodeAction::default());
         across.index = Some(index);
         across.filter("grafana");
         assert_eq!(across.visible.len(), 1);

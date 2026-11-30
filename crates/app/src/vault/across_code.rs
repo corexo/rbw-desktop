@@ -2,10 +2,12 @@
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
-use rbw_desktop_core::{Account, Backend, Error, LockState, Result, Secret, VerificationCode};
+use rbw_desktop_core::{
+    Account, Backend, Error, ItemId, LockState, Result, Secret, VerificationCode,
+};
 use rbw_desktop_ui::{ButtonStyle, IconName, button};
 
 use super::{
@@ -17,64 +19,78 @@ use crate::reprompt::{Reprompt, Unlocked};
 use crate::{alerts, backend, clipboard, recent};
 
 #[derive(Default)]
-pub(super) struct CodeAction {
-    _task: Option<Task<()>>,
-    asking: Option<Prompt>,
+pub(super) enum CodeAction<P = Prompt> {
+    #[default]
+    Idle,
+    Active {
+        owner: Account,
+        item: ItemId,
+        stage: CodeStage<P>,
+    },
 }
 
-struct Prompt {
-    owner: Account,
+pub(super) enum CodeStage<P> {
+    Reading { _task: Task<()> },
+    Asking(P),
+}
+
+pub(super) struct Prompt {
     label: String,
     view: Entity<Reprompt>,
     _subscription: Subscription,
 }
 
-impl CodeAction {
-    /// Carry only an active password prompt through an index refresh. An in-flight
-    /// code delivery is always canceled when the account snapshot changes.
-    pub(super) fn on_refresh(&mut self, accounts: &[Account]) -> Self {
-        Self {
-            _task: None,
-            asking: self
-                .asking
-                .take()
-                .filter(|prompt| same_unlocked_owner(&prompt.owner, accounts)),
+impl<P> CodeAction<P> {
+    fn prompt(&self) -> Option<&P> {
+        match self {
+            Self::Active {
+                stage: CodeStage::Asking(prompt),
+                ..
+            } => Some(prompt),
+            _ => None,
         }
     }
 
-    pub(super) fn validate_prompt(&mut self, index: &SearchIndex, cx: &App) {
-        if let Some(prompt) = &self.asking {
-            let item = prompt.view.read(cx).item();
-            if !index.rows.iter().any(|row| {
-                row.account == prompt.owner.id
-                    && row.item.summary.id == *item
-                    && row.item.summary.has_code
-            }) {
-                self.asking = None;
-            }
+    /// Keep a read or a password prompt through unrelated account changes. A
+    /// lock, sign-out or profile replacement drops the task and its callback.
+    pub(super) fn on_refresh(&mut self, accounts: &[Account]) -> Self {
+        let action = std::mem::take(self);
+        if matches!(&action, Self::Active { owner, .. } if same_unlocked_owner(owner, accounts)) {
+            action
+        } else {
+            Self::Idle
         }
     }
+
+    /// A failed summary request says nothing about whether the item exists.
+    /// Only a successful refresh of its own vault can invalidate the target.
+    pub(super) fn validate(&mut self, index: &SearchIndex) {
+        if let Self::Active { owner, item, .. } = self
+            && !index.failed.contains(&owner.id)
+            && !index.rows.iter().any(|row| {
+                row.account == owner.id && row.item.summary.id == *item && row.item.summary.has_code
+            })
+        {
+            *self = Self::Idle;
+        }
+    }
+}
+
+fn same_owner(owner: &Account, current: &Account) -> bool {
+    current.id == owner.id
+        && current.state == LockState::Unlocked
+        && current.email == owner.email
+        && current.server == owner.server
 }
 
 fn same_unlocked_owner(owner: &Account, accounts: &[Account]) -> bool {
-    accounts.iter().any(|account| {
-        account.id == owner.id
-            && account.state == LockState::Unlocked
-            && account.email == owner.email
-            && account.server == owner.server
-    })
+    accounts.iter().any(|current| same_owner(owner, current))
 }
 
-fn unlocked(row: &SearchRow, accounts: &[Account]) -> bool {
-    accounts
-        .iter()
-        .any(|a| a.id == row.account && a.state == LockState::Unlocked)
-}
-
-fn read_code(backend: &dyn Backend, row: &SearchRow) -> Result<VerificationCode> {
-    let code = backend.verification_code(&row.account, &row.item.summary.id)?;
-    // A lock or sign-out may have completed while rbw was returning the code.
-    if backend.account(&row.account)?.state != LockState::Unlocked {
+fn read_code(backend: &dyn Backend, owner: &Account, item: &ItemId) -> Result<VerificationCode> {
+    let code = backend.verification_code(&owner.id, item)?;
+    // A lock, sign-out or profile replacement may have occurred during the read.
+    if !same_owner(owner, &backend.account(&owner.id)?) {
         return Err(Error::Locked);
     }
     Ok(code)
@@ -106,7 +122,7 @@ pub(super) fn copy_button(
 
 impl VaultView {
     pub(super) fn code_prompt(&self) -> Option<&Entity<Reprompt>> {
-        Some(&self.across.as_ref()?.action.asking.as_ref()?.view)
+        Some(&self.across.as_ref()?.action.prompt()?.view)
     }
 
     /// Replacing the action drops both the in-flight delivery and any unlock prompt.
@@ -125,7 +141,7 @@ impl VaultView {
         if self
             .across
             .as_ref()
-            .is_some_and(|a| a.action.asking.is_some())
+            .is_some_and(|a| a.action.prompt().is_some())
         {
             return;
         }
@@ -145,21 +161,33 @@ impl VaultView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locking || !unlocked(&row, Accounts::global(cx).read(cx).list()) {
+        if self.locking {
             return;
         }
+        let Some(owner) = Accounts::global(cx)
+            .read(cx)
+            .get(&row.account)
+            .filter(|owner| owner.state == LockState::Unlocked)
+            .cloned()
+        else {
+            return;
+        };
         let Some(across) = &mut self.across else {
             return;
         };
-        let request = row.clone();
+        let request = owner.clone();
+        let item = row.item.summary.id.clone();
+        let requested_item = item.clone();
+        let expected_owner = owner.clone();
         let task = backend::request_in(
             window,
             cx,
-            move |backend| read_code(backend, &request),
+            move |backend| read_code(backend, &request, &requested_item),
             move |this, result, window, cx| {
+                this.cancel_across_code();
                 if this.across.is_none()
                     || this.locking
-                    || !unlocked(&row, Accounts::global(cx).read(cx).list())
+                    || !same_unlocked_owner(&expected_owner, Accounts::global(cx).read(cx).list())
                 {
                     return;
                 }
@@ -184,9 +212,10 @@ impl VaultView {
                 }
             },
         );
-        across.action = CodeAction {
-            _task: Some(task),
-            asking: None,
+        across.action = CodeAction::Active {
+            owner,
+            item,
+            stage: CodeStage::Reading { _task: task },
         };
         cx.notify();
     }
@@ -202,6 +231,7 @@ impl VaultView {
         );
         let prompt = cx
             .new(|cx| Reprompt::new(row.account.clone(), row.item.summary.id.clone(), window, cx));
+        let item = row.item.summary.id.clone();
         let subscription =
             cx.subscribe_in(&prompt, window, move |this, _, _: &Unlocked, window, cx| {
                 this.cancel_across_code();
@@ -210,18 +240,21 @@ impl VaultView {
             });
         prompt.update(cx, |view, cx| view.focus(window, cx));
         if let Some(across) = &mut self.across {
-            across.action.asking = Some(Prompt {
+            across.action = CodeAction::Active {
                 owner: account.clone(),
-                label,
-                view: prompt,
-                _subscription: subscription,
-            });
+                item,
+                stage: CodeStage::Asking(Prompt {
+                    label,
+                    view: prompt,
+                    _subscription: subscription,
+                }),
+            };
         }
         cx.notify();
     }
 
     pub(super) fn render_code_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let asking = self.across.as_ref()?.action.asking.as_ref()?;
+        let asking = self.across.as_ref()?.action.prompt()?;
         let cancel = cx.listener(|this, _, window, cx| {
             this.cancel_across_code();
             this.find(&super::Find, window, cx);
@@ -279,6 +312,90 @@ mod tests {
         accounts[0].email = Some("different@example.invalid".into());
         assert!(!same_unlocked_owner(&owner, &accounts));
         assert!(!same_unlocked_owner(&owner, &accounts[1..]));
+    }
+
+    #[test]
+    fn in_flight_code_action_survives_two_refreshes_and_a_failed_owner_listing() {
+        let backend = FakeBackend::new();
+        for account in backend.accounts().unwrap() {
+            backend.unlock_now(&account.id);
+        }
+        let mut accounts = backend.accounts().unwrap();
+        let index = search_index::load(&backend, &accounts);
+        let row = index
+            .rows
+            .iter()
+            .find(|row| row.item.summary.has_code && !row.item.summary.reprompt)
+            .unwrap();
+        let owner = backend.account(&row.account).unwrap();
+        let other = accounts.iter_mut().find(|a| a.id != owner.id).unwrap();
+        other.state = LockState::Locked;
+        let mut initial: CodeAction = CodeAction::Active {
+            owner: owner.clone(),
+            item: row.item.summary.id.clone(),
+            stage: CodeStage::Reading {
+                _task: Task::ready(()),
+            },
+        };
+        let mut first = initial.on_refresh(&accounts);
+        assert!(matches!(initial, CodeAction::Idle));
+        let mut next = first.on_refresh(&accounts);
+        next.validate(&SearchIndex {
+            rows: vec![],
+            failed: vec![owner.id.clone()],
+        });
+        assert!(matches!(
+            next,
+            CodeAction::Active {
+                stage: CodeStage::Reading { .. },
+                ..
+            }
+        ));
+        next.validate(&index);
+        assert!(matches!(next, CodeAction::Active { .. }));
+        assert!(read_code(&backend, &owner, &row.item.summary.id).is_ok());
+
+        // A successful read of the owner's vault that omits the item is definitive.
+        next.validate(&SearchIndex::default());
+        assert!(matches!(next, CodeAction::Idle));
+    }
+
+    #[test]
+    fn typed_prompt_survives_temporary_list_failure_but_closes_on_owner_lock() {
+        let backend = FakeBackend::new();
+        for account in backend.accounts().unwrap() {
+            backend.unlock_now(&account.id);
+        }
+        let mut accounts = backend.accounts().unwrap();
+        let index = search_index::load(&backend, &accounts);
+        let row = index
+            .rows
+            .iter()
+            .find(|row| row.item.summary.has_code && row.item.summary.reprompt)
+            .unwrap();
+        let owner = backend.account(&row.account).unwrap();
+        // Substitute a prompt payload for GPUI's password field. Keeping it
+        // intact across refreshes is what preserves the user's typing and focus.
+        let mut action = CodeAction::Active {
+            owner: owner.clone(),
+            item: row.item.summary.id.clone(),
+            stage: CodeStage::Asking(vec!["input state"]),
+        };
+        let mut refreshed = action.on_refresh(&accounts);
+        refreshed.validate(&SearchIndex {
+            rows: vec![],
+            failed: vec![owner.id.clone()],
+        });
+        assert_eq!(refreshed.prompt().unwrap().as_slice(), ["input state"]);
+        refreshed.validate(&index);
+        assert!(refreshed.prompt().is_some());
+        accounts
+            .iter_mut()
+            .find(|a| a.id == owner.id)
+            .unwrap()
+            .state = LockState::Locked;
+        assert!(matches!(refreshed.on_refresh(&accounts), CodeAction::Idle));
+        assert!(matches!(refreshed, CodeAction::Idle));
     }
 
     #[test]
@@ -341,16 +458,24 @@ mod tests {
             .edit_item(&second.account, &second.item.summary.id, &item.data)
             .unwrap();
 
-        assert!(matches!(read_code(&backend, first), Err(Error::NotFound)));
-        assert!(read_code(&backend, second).is_ok());
+        assert!(matches!(
+            read_code(&backend, &accounts[0], &first.item.summary.id),
+            Err(Error::NotFound)
+        ));
+        assert!(read_code(&backend, &accounts[1], &second.item.summary.id).is_ok());
         // A code read can succeed while the following status check detects
         // a lock or goes unavailable. Neither may release the fetched code.
         backend.fail(Operation::Account, Error::Offline);
-        assert!(matches!(read_code(&backend, second), Err(Error::Offline)));
+        assert!(matches!(
+            read_code(&backend, &accounts[1], &second.item.summary.id),
+            Err(Error::Offline)
+        ));
         backend.succeed(Operation::Account);
         backend.lock(&second.account).unwrap();
-        assert!(!unlocked(second, &backend.accounts().unwrap()));
-        assert!(matches!(read_code(&backend, second), Err(Error::Locked)));
+        assert!(matches!(
+            read_code(&backend, &accounts[1], &second.item.summary.id),
+            Err(Error::Locked)
+        ));
     }
 
     #[test]
@@ -366,7 +491,11 @@ mod tests {
             .find(|row| row.item.summary.has_code && row.item.summary.reprompt)
             .unwrap();
         assert!(matches!(
-            read_code(&backend, target),
+            read_code(
+                &backend,
+                &backend.account(&target.account).unwrap(),
+                &target.item.summary.id
+            ),
             Err(Error::RepromptRequired)
         ));
         backend
@@ -376,6 +505,13 @@ mod tests {
                 &FakeBackend::PASSWORD.into(),
             )
             .unwrap();
-        assert!(read_code(&backend, target).is_ok());
+        assert!(
+            read_code(
+                &backend,
+                &backend.account(&target.account).unwrap(),
+                &target.item.summary.id
+            )
+            .is_ok()
+        );
     }
 }
