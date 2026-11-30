@@ -3,7 +3,7 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, ScrollStrategy,
     Styled as _, Task, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use rbw_desktop_core::{Account, LockState};
+use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
 use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
 
 use super::{VaultView, across_code::CodeAction, search_index};
@@ -15,25 +15,79 @@ pub(super) struct Across {
     index: Option<search_index::SearchIndex>,
     visible: Vec<usize>,
     selected: usize,
+    /// The selection to restore after a refresh, including a refresh superseding another.
+    restore: Option<(AccountId, ItemId)>,
     scroll: UniformListScrollHandle,
     /// Dropping the old task cancels delivery when the account snapshot changes.
     _load: Task<()>,
 }
 
+impl Across {
+    fn loading(restore: Option<(AccountId, ItemId)>, load: Task<()>, action: CodeAction) -> Self {
+        Self {
+            action,
+            index: None,
+            visible: Vec::new(),
+            selected: 0,
+            restore,
+            scroll: UniformListScrollHandle::new(),
+            _load: load,
+        }
+    }
+
+    fn selected_row(&self) -> Option<&search_index::SearchRow> {
+        self.index
+            .as_ref()?
+            .rows
+            .get(*self.visible.get(self.selected)?)
+    }
+
+    fn selection_to_restore(&self) -> Option<(AccountId, ItemId)> {
+        self.selected_row()
+            .map(|row| (row.account.clone(), row.item.summary.id.clone()))
+            .or_else(|| self.restore.clone())
+    }
+
+    fn filter(&mut self, query: &str) {
+        let Some(index) = &self.index else { return };
+        self.visible = index
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.item.matches(query).then_some(i))
+            .collect();
+        self.selected = self
+            .restore
+            .take()
+            .and_then(|(owner, id)| {
+                self.visible.iter().position(|&i| {
+                    let row = &index.rows[i];
+                    row.account == owner && row.item.summary.id == id
+                })
+            })
+            .unwrap_or(0);
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+    }
+}
+
 impl VaultView {
     pub(super) fn load_across(&mut self, cx: &mut Context<Self>) {
+        let restore = self.across.as_ref().and_then(Across::selection_to_restore);
         self.select(None, cx);
         let accounts = self.accounts.clone();
         let load = backend::request(
             cx,
             move |backend| Ok(search_index::load(backend, &accounts)),
             |this, result, cx| {
+                let query = this.query(cx);
                 if let Some(across) = &mut this.across {
                     if let Ok(index) = &result {
                         across.action.validate_prompt(index, cx);
                     }
                     across.index = result.ok();
-                    this.filter_across(cx);
+                    across.filter(&query);
+                    cx.notify();
                 }
             },
         );
@@ -42,30 +96,16 @@ impl VaultView {
             .as_mut()
             .map(|across| across.action.on_refresh(&self.accounts))
             .unwrap_or_default();
-        self.across = Some(Across {
-            action,
-            index: None,
-            visible: Vec::new(),
-            selected: 0,
-            scroll: UniformListScrollHandle::new(),
-            _load: load,
-        });
+        self.across = Some(Across::loading(restore, load, action));
         cx.notify();
     }
 
     pub(super) fn filter_across(&mut self, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        if let Some(across) = &mut self.across
-            && let Some(index) = &across.index
-        {
-            across.selected = 0;
-            across.scroll.scroll_to_item(0, ScrollStrategy::Top);
-            across.visible = index
-                .rows
-                .iter()
-                .enumerate()
-                .filter_map(|(i, row)| row.item.matches(&query).then_some(i))
-                .collect();
+        if let Some(across) = &mut self.across {
+            // A new query starts at its first match, even if a refresh is pending.
+            across.restore = None;
+            across.filter(&query);
         }
         cx.notify();
     }
@@ -93,9 +133,7 @@ impl VaultView {
     }
 
     pub(super) fn selected_across_row(&self) -> Option<&search_index::SearchRow> {
-        let across = self.across.as_ref()?;
-        let index = across.index.as_ref()?;
-        index.rows.get(*across.visible.get(across.selected)?)
+        self.across.as_ref()?.selected_row()
     }
 
     pub(super) fn open_selected_across(&mut self, cx: &mut Context<Self>) {
@@ -255,5 +293,52 @@ pub(super) fn account_label(account: &Account, accounts: &[Account]) -> String {
         format!("{name} · {server} · {}", account.id)
     } else {
         format!("{name} · {server}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::Request;
+    use rbw_desktop_core::{Backend, FakeBackend, ItemKind};
+
+    #[test]
+    fn reloading_keeps_the_owner_of_a_selected_duplicate() {
+        let backend = FakeBackend::new();
+        for account in backend.accounts().unwrap() {
+            backend.unlock_now(&account.id);
+        }
+        let accounts = backend.accounts().unwrap();
+        let shared = super::super::tests::item("Shared", ItemKind::Login);
+        let row = |account: &Account| search_index::SearchRow {
+            account: account.id.clone(),
+            item: super::super::Indexed::new(shared.clone()),
+        };
+        let index = || search_index::SearchIndex {
+            rows: accounts.iter().map(row).collect(),
+            failed: vec![],
+        };
+        let mut before = Across::loading(None, Task::ready(()), CodeAction::default());
+        before.index = Some(index());
+        before.filter("shared");
+        before.selected = 1;
+
+        // A second reload can replace one that has not finished yet.
+        let pending = Across::loading(
+            before.selection_to_restore(),
+            Task::ready(()),
+            CodeAction::default(),
+        );
+        let mut after = Across::loading(
+            pending.selection_to_restore(),
+            Task::ready(()),
+            CodeAction::default(),
+        );
+        after.index = Some(index());
+        after.filter("shared");
+        assert_eq!(
+            after.selected_row().unwrap().open_request(&accounts),
+            Some(Request::OpenItem(accounts[1].id.clone(), shared.id))
+        );
     }
 }
