@@ -6,11 +6,12 @@ use gpui::{
 use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
 use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
 
-use super::{VaultView, search_index};
+use super::{VaultView, across_code::CodeAction, search_index};
 use crate::accounts::{self, Accounts, Request};
 use crate::backend;
 
 pub(super) struct Across {
+    pub(super) action: CodeAction,
     index: Option<search_index::SearchIndex>,
     visible: Vec<usize>,
     selected: usize,
@@ -34,6 +35,7 @@ impl VaultView {
             },
         );
         self.across = Some(Across {
+            action: CodeAction::default(),
             index: None,
             visible: Vec::new(),
             selected: 0,
@@ -44,6 +46,7 @@ impl VaultView {
     }
 
     pub(super) fn filter_across(&mut self, cx: &mut Context<Self>) {
+        self.cancel_across_code();
         let query = self.query(cx);
         if let Some(across) = &mut self.across
             && let Some(index) = &across.index
@@ -68,6 +71,7 @@ impl VaultView {
     }
 
     pub(super) fn step_across(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.cancel_across_code();
         if let Some(across) = &mut self.across {
             across.selected = if forward {
                 (across.selected + 1).min(across.visible.len().saturating_sub(1))
@@ -81,12 +85,14 @@ impl VaultView {
         }
     }
 
+    pub(super) fn selected_across_row(&self) -> Option<&search_index::SearchRow> {
+        let across = self.across.as_ref()?;
+        let index = across.index.as_ref()?;
+        index.rows.get(*across.visible.get(across.selected)?)
+    }
+
     pub(super) fn open_selected_across(&mut self, cx: &mut Context<Self>) {
-        if let Some(across) = &self.across
-            && let Some(index) = &across.index
-            && let Some(&position) = across.visible.get(across.selected)
-        {
-            let row = &index.rows[position];
+        if let Some(row) = self.selected_across_row() {
             self.open_across(&row.account, &row.item.summary.id, cx);
         }
     }
@@ -106,6 +112,9 @@ impl VaultView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(prompt) = self.render_code_prompt(cx) {
+            return prompt;
+        }
         let theme = cx.theme();
         let (height, fill, secondary) = (
             theme.metrics.toolbar_height,
@@ -146,40 +155,39 @@ impl VaultView {
             })
             .collect::<Vec<_>>()
             .join("  ·  ");
-        let body = if across.index.is_none() {
-            div()
-                .p(px(12.))
-                .child("Loading accounts…")
-                .into_any_element()
-        } else if across.visible.is_empty() {
-            div().p(px(12.)).child("No Results").into_any_element()
-        } else {
-            uniform_list(
-                "all-accounts-results",
-                across.visible.len(),
-                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                    let Some(across) = &this.across else {
-                        return Vec::new();
-                    };
-                    let Some(index) = &across.index else {
-                        return Vec::new();
-                    };
-                    range
-                        .filter_map(|pos| {
-                            let row = index.rows.get(*across.visible.get(pos)?)?;
-                            let account = this
-                                .accounts
-                                .iter()
-                                .find(|a| a.id == row.account && a.state == LockState::Unlocked)?;
-                            let name = account_label(account, &this.accounts);
-                            let item = &row.item.summary;
-                            let subtitle = item
-                                .subtitle
-                                .as_ref()
-                                .map_or_else(|| name.clone(), |user| format!("{user} · {name}"));
-                            let (owner, id) = (account.id.clone(), item.id.clone());
-                            Some(
-                                list_row(
+        let body =
+            if across.index.is_none() {
+                div()
+                    .p(px(12.))
+                    .child("Loading accounts…")
+                    .into_any_element()
+            } else if across.visible.is_empty() {
+                div().p(px(12.)).child("No Results").into_any_element()
+            } else {
+                uniform_list(
+                    "all-accounts-results",
+                    across.visible.len(),
+                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                        let Some(across) = &this.across else {
+                            return Vec::new();
+                        };
+                        let Some(index) = &across.index else {
+                            return Vec::new();
+                        };
+                        range
+                            .filter_map(|pos| {
+                                let row = index.rows.get(*across.visible.get(pos)?)?;
+                                let account = this.accounts.iter().find(|a| {
+                                    a.id == row.account && a.state == LockState::Unlocked
+                                })?;
+                                let name = account_label(account, &this.accounts);
+                                let item = &row.item.summary;
+                                let subtitle = item.subtitle.as_ref().map_or_else(
+                                    || name.clone(),
+                                    |user| format!("{user} · {name}"),
+                                );
+                                let (owner, id) = (account.id.clone(), item.id.clone());
+                                let open = list_row(
                                     ("all-accounts-result", pos),
                                     item.name.clone(),
                                     Some(subtitle.into()),
@@ -187,17 +195,26 @@ impl VaultView {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| this.open_across(&owner, &id, cx),
-                                )),
-                            )
-                        })
-                        .collect()
-                }),
-            )
-            .track_scroll(&across.scroll)
-            .flex_1()
-            .min_h_0()
-            .into_any_element()
-        };
+                                ));
+                                let code = item
+                                    .has_code
+                                    .then(|| super::across_code::copy_button(row, &name, pos, cx));
+                                Some(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .child(div().min_w_0().flex_1().child(open))
+                                        .children(code),
+                                )
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(&across.scroll)
+                .flex_1()
+                .min_h_0()
+                .into_any_element()
+            };
         div()
             .key_context("AccountSearch")
             .flex_1()
@@ -219,7 +236,7 @@ impl VaultView {
     }
 }
 
-fn account_label(account: &Account, accounts: &[Account]) -> String {
+pub(super) fn account_label(account: &Account, accounts: &[Account]) -> String {
     let name = accounts::name(account);
     let server = accounts::server_name(&account.server);
     let ambiguous = accounts.iter().any(|other| {

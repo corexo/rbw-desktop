@@ -1,6 +1,7 @@
 //! The vault window: sidebar, item list and the selected item.
 
 mod across;
+mod across_code;
 mod context_menu;
 mod detail;
 mod editor;
@@ -110,6 +111,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", SelectNext, Some("AccountSearch > Input")),
         KeyBinding::new("up", SelectPrevious, Some("AccountSearch > Input")),
         KeyBinding::new("escape", ClearSearch, Some("AccountSearch > Input")),
+        KeyBinding::new("escape", ClearSearch, Some("AccountCode > Input")),
         KeyBinding::new("down", SelectNext, Some("VaultList")),
         KeyBinding::new("up", SelectPrevious, Some("VaultList")),
         KeyBinding::new("shift-f10", OpenContextMenu, Some("VaultList")),
@@ -1060,6 +1062,7 @@ impl VaultView {
         if self.locking {
             return;
         }
+        self.cancel_across_code();
         self.locking = true;
         let account = self.account_id();
         let locked = account.clone();
@@ -1328,6 +1331,7 @@ impl Render for VaultView {
         if self.across.is_some() {
             return div()
                 .key_context(CONTEXT)
+                .on_action(cx.listener(Self::copy_selected_across_code))
                 .on_action(cx.listener(Self::find))
                 .on_action(cx.listener(Self::clear_search))
                 .on_action(cx.listener(Self::lock))

@@ -568,6 +568,9 @@ impl MainWindow {
             Screen::Lock(_) | Screen::SignIn(_) | Screen::Unavailable(_)
         );
         let old = std::mem::replace(&mut self.screen, screen);
+        if let Screen::Vault(view) = &old {
+            view.update(cx, |vault, _| vault.cancel_across_code());
+        }
         self.leaving = match old {
             Screen::Vault(_) if closes_vault => None,
             old => old.view(),
