@@ -94,7 +94,7 @@ impl VaultView {
 
     fn close_main_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.main_menu_open = false;
-        window.focus(&self.list_focus, cx);
+        window.focus(&super::Focusable::focus_handle(self, cx), cx);
         cx.notify();
     }
 

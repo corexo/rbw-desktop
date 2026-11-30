@@ -1,7 +1,7 @@
 //! Search across unlocked accounts. Choosing a result opens its owning vault.
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div, px,
-    uniform_list,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, ScrollStrategy,
+    Styled as _, Task, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
 use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
@@ -13,12 +13,15 @@ use crate::backend;
 pub(super) struct Across {
     index: Option<search_index::SearchIndex>,
     visible: Vec<usize>,
+    selected: usize,
+    scroll: UniformListScrollHandle,
     /// Dropping the old task cancels delivery when the account snapshot changes.
     _load: Task<()>,
 }
 
 impl VaultView {
     pub(super) fn load_across(&mut self, cx: &mut Context<Self>) {
+        self.select(None, cx);
         let accounts = self.accounts.clone();
         let load = backend::request(
             cx,
@@ -33,6 +36,8 @@ impl VaultView {
         self.across = Some(Across {
             index: None,
             visible: Vec::new(),
+            selected: 0,
+            scroll: UniformListScrollHandle::new(),
             _load: load,
         });
         cx.notify();
@@ -43,6 +48,8 @@ impl VaultView {
         if let Some(across) = &mut self.across
             && let Some(index) = &across.index
         {
+            across.selected = 0;
+            across.scroll.scroll_to_item(0, ScrollStrategy::Top);
             across.visible = index
                 .rows
                 .iter()
@@ -53,12 +60,33 @@ impl VaultView {
         cx.notify();
     }
 
-    pub(super) fn open_first_across(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn leave_across(&mut self, cx: &mut Context<Self>) {
+        if self.across.take().is_some() {
+            self.refilter(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn step_across(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(across) = &mut self.across {
+            across.selected = if forward {
+                (across.selected + 1).min(across.visible.len().saturating_sub(1))
+            } else {
+                across.selected.saturating_sub(1)
+            };
+            across
+                .scroll
+                .scroll_to_item(across.selected, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn open_selected_across(&mut self, cx: &mut Context<Self>) {
         if let Some(across) = &self.across
             && let Some(index) = &across.index
-            && let Some(&first) = across.visible.first()
+            && let Some(&position) = across.visible.get(across.selected)
         {
-            let row = &index.rows[first];
+            let row = &index.rows[position];
             self.open_across(&row.account, &row.item.summary.id, cx);
         }
     }
@@ -155,7 +183,7 @@ impl VaultView {
                                     ("all-accounts-result", pos),
                                     item.name.clone(),
                                     Some(subtitle.into()),
-                                    false,
+                                    pos == across.selected,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| this.open_across(&owner, &id, cx),
@@ -165,11 +193,13 @@ impl VaultView {
                         .collect()
                 }),
             )
+            .track_scroll(&across.scroll)
             .flex_1()
             .min_h_0()
             .into_any_element()
         };
         div()
+            .key_context("AccountSearch")
             .flex_1()
             .min_w_0()
             .h_full()

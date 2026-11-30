@@ -107,6 +107,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(secondary!("c"), CopyPassword, Some("ItemDetail")),
         KeyBinding::new(secondary!("shift-c"), CopyUsername, Some(CONTEXT)),
         KeyBinding::new(secondary!("alt-c"), CopyCode, Some(CONTEXT)),
+        KeyBinding::new("down", SelectNext, Some("AccountSearch > Input")),
+        KeyBinding::new("up", SelectPrevious, Some("AccountSearch > Input")),
+        KeyBinding::new("escape", ClearSearch, Some("AccountSearch > Input")),
         KeyBinding::new("down", SelectNext, Some("VaultList")),
         KeyBinding::new("up", SelectPrevious, Some("VaultList")),
         KeyBinding::new("shift-f10", OpenContextMenu, Some("VaultList")),
@@ -453,7 +456,7 @@ impl VaultView {
                 InputEvent::Change if this.across.is_some() => this.filter_across(cx),
                 InputEvent::Change => this.refilter(cx),
                 InputEvent::PressEnter { .. } if this.across.is_some() => {
-                    this.open_first_across(cx)
+                    this.open_selected_across(cx)
                 }
                 InputEvent::PressEnter { .. } => {
                     window.focus(&this.list_focus, cx);
@@ -717,6 +720,10 @@ impl VaultView {
     /// items are known, the selection stays as it is, such as an item
     /// shown from the menu bar panel as the vault opens.
     fn refilter(&mut self, cx: &mut Context<Self>) {
+        if self.across.is_some() {
+            self.filter_across(cx);
+            return;
+        }
         let query = self.query(cx);
         let order = Prefs::global(cx).read(cx).get().sort;
         self.sorted_by = order;
@@ -914,6 +921,7 @@ impl VaultView {
     /// selection kept; with nothing to clear, the list takes the keyboard.
     fn clear_search(&mut self, _: &ClearSearch, window: &mut Window, cx: &mut Context<Self>) {
         if self.query(cx).is_empty() {
+            self.leave_across(cx);
             window.focus(&self.list_focus, cx);
         } else {
             self.search
@@ -1185,6 +1193,7 @@ impl VaultView {
     }
 
     fn show_generator(&mut self, _: &ShowGenerator, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_across(cx);
         if self.generator_open {
             self.close_generator(window, cx);
             return;
@@ -1298,14 +1307,18 @@ impl AccountMenu for VaultView {
         &self.account_menu_focus
     }
 
-    fn menu_return(&self, _: &App) -> FocusHandle {
-        self.list_focus.clone()
+    fn menu_return(&self, cx: &App) -> FocusHandle {
+        self.focus_handle(cx)
     }
 }
 
 impl Focusable for VaultView {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.list_focus.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.across.is_some() {
+            self.search.focus_handle(cx)
+        } else {
+            self.list_focus.clone()
+        }
     }
 }
 
@@ -1318,6 +1331,11 @@ impl Render for VaultView {
                 .on_action(cx.listener(Self::find))
                 .on_action(cx.listener(Self::clear_search))
                 .on_action(cx.listener(Self::lock))
+                .on_action(cx.listener(Self::show_generator))
+                .on_action(
+                    cx.listener(|this, _: &SelectPrevious, _, cx| this.step_across(false, cx)),
+                )
+                .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step_across(true, cx)))
                 .size_full()
                 .flex()
                 .child(sidebar)
