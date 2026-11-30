@@ -947,4 +947,92 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| assert!(!window.is_action_available(&crate::vault::CopyCode, cx)));
     }
+
+    #[test]
+    fn copying_a_duplicate_from_the_other_account_survives_down_and_clears_on_owner_lock() {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        let accounts = fake.accounts().unwrap();
+        for account in &accounts {
+            fake.unlock_now(&account.id);
+            fake.add_logins(&account.id, 1);
+        }
+        let other_items = fake.items(&accounts[1].id).unwrap();
+        let duplicate = fake
+            .items(&accounts[0].id)
+            .unwrap()
+            .into_iter()
+            .find(|a| other_items.iter().any(|b| a.id == b.id && a.name == b.name))
+            .unwrap()
+            .id;
+        for (account, name, seed) in [
+            (&accounts[0], "first", "synthetic A"),
+            (&accounts[1], "zqzfixture", "synthetic B"),
+        ] {
+            let mut item = fake.item(&account.id, &duplicate).unwrap();
+            let ItemContent::Login(login) = &mut item.data.content else {
+                panic!("expected login")
+            };
+            login.totp = seed.into();
+            item.data.name = name.into();
+            fake.edit_item(&account.id, &duplicate, &item.data).unwrap();
+        }
+
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(accounts[0].id.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected vault")
+            };
+            vault
+                .clone()
+                .update(cx, |vault, cx| vault.show_across(window, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("z q z");
+        cx.run_until_parked();
+        let code = |index: usize| {
+            fake.verification_code(&accounts[index].id, &duplicate)
+                .unwrap()
+                .code
+        };
+        let before = code(1);
+        fake.set_latency_of(
+            rbw_desktop_core::Operation::VerificationCode,
+            Duration::from_millis(10),
+        );
+        // Queue Down in the same event turn, before the asynchronous copy can finish.
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::vault::CopyCode), cx);
+            window.dispatch_action(Box::new(crate::vault::SelectNext), cx);
+        });
+        cx.run_until_parked();
+        let after = code(1);
+        let first = code(0);
+        cx.update(|_, cx| {
+            let held = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap();
+            assert!(held == before.expose() || held == after.expose());
+            assert!(held != first.expose());
+            assert_eq!(crate::clipboard::copy_count(cx), 1);
+        });
+        fake.lock(&accounts[1].id).unwrap();
+        cx.update(|_, cx| accounts::refresh(cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_none()
+            );
+            assert!(!crate::clipboard::has_pending_secret(cx));
+        });
+    }
 }

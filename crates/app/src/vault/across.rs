@@ -162,7 +162,6 @@ impl VaultView {
     }
 
     pub(super) fn step_across(&mut self, forward: bool, cx: &mut Context<Self>) {
-        self.cancel_across_code();
         if let Some(across) = &mut self.across
             && let Some(last) = across.visible.len().checked_sub(1)
         {
@@ -172,6 +171,10 @@ impl VaultView {
                 (None, true) => 0,
                 (None, false) => last,
             };
+            if across.selected == Some(selected) {
+                return;
+            }
+            across.action = CodeAction::default();
             across.selected = Some(selected);
             across
                 .scroll
