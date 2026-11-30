@@ -493,6 +493,11 @@ pub struct VaultView {
 impl EventEmitter<Request> for VaultView {}
 
 impl VaultView {
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn shown_item<'a>(&self, cx: &'a App) -> Option<&'a Item> {
+        self.detail.read(cx).item()
+    }
+
     pub fn new(
         account: Account,
         accounts: Vec<Account>,
@@ -983,6 +988,13 @@ impl VaultView {
     }
 
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if self.across.is_none()
+            && self
+                .detail
+                .update(cx, |detail, cx| detail.focus_password_for_find(window, cx))
+        {
+            return;
+        }
         self.search
             .update(cx, |search, cx| search.focus(window, cx));
     }

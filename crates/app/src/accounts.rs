@@ -273,6 +273,8 @@ pub fn sign_out(
         if !cx.default_global::<SigningOut>().0.insert(id.clone()) {
             return;
         }
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        crate::autofill::account_lock_requested(&id, cx);
         let removing = id.clone();
         let removed = backend::call(cx, move |backend| backend.remove_account(&removing));
         // The window that asked hears of a failure if it is still open.

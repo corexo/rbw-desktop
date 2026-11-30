@@ -808,6 +808,8 @@ impl QuickPanel {
             return;
         };
         self.locking = true;
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        crate::autofill::account_lock_requested(&account, cx);
         let locked = account.clone();
         self.lock_task = backend::request(
             cx,

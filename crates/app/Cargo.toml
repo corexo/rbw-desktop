@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [features]
+# Enables desktop interaction tests on GPUI’s in-memory platform.
+headless-tests = ["gpui/test-support"]
 # Prints how long each window takes to draw, for tools/perf.
 frame-stats = ["gpui/profiler"]
 # Experimental direct write to verified native macOS password fields.

@@ -591,6 +591,10 @@ mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    use rbw_desktop_core::{Backend, FakeBackend};
+
+    use super::super::SourceGuard;
+
     fn fixture(pid: i32, start: u64, window: u16, field: u16) -> Focus<u16> {
         Focus {
             process: RunningTarget { pid, start },
@@ -620,8 +624,13 @@ mod tests {
     #[test]
     fn a_slow_worker_allows_source_revocation_before_writing() {
         let worker = Worker::new(|| ()).unwrap();
-        let permit = WritePermit::default();
-        let job_permit = permit.clone();
+        let backend = FakeBackend::new();
+        let accounts = backend.accounts().unwrap();
+        let guard = SourceGuard {
+            account: accounts[0].clone(),
+            permit: WritePermit::default(),
+        };
+        let job_permit = guard.permit.clone();
         let (entered, waiting) = mpsc::sync_channel(0);
         let (resume, blocked) = mpsc::sync_channel(0);
         let result = worker
@@ -645,7 +654,14 @@ mod tests {
         // source lock and revokes before the worker is allowed to continue.
         waiting.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        permit.revoke();
+        guard.lock_requested(&accounts[1].id);
+        assert!(
+            guard
+                .permit
+                .check(Instant::now() + Duration::from_secs(5), Instant::now())
+                .is_ok()
+        );
+        guard.lock_requested(&accounts[0].id);
         resume.send(()).unwrap();
         assert_eq!(
             result.recv_timeout(Duration::from_secs(5)).unwrap(),

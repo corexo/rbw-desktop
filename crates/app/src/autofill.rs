@@ -225,6 +225,12 @@ impl Drop for SourceGuard {
 }
 
 impl SourceGuard {
+    fn lock_requested(&self, id: &AccountId) {
+        if self.account.id == *id {
+            self.permit.revoke();
+        }
+    }
+
     fn observe(&self, unlocked: bool) {
         if !unlocked {
             self.permit.revoke();
@@ -379,12 +385,8 @@ pub fn account_lock_requested(id: &AccountId, cx: &mut App) {
     let Some(state) = cx.try_global::<Autofill>() else {
         return;
     };
-    if let Some(guard) = state
-        .filling
-        .as_ref()
-        .filter(|guard| guard.account.id == *id)
-    {
-        guard.permit.revoke();
+    if let Some(guard) = &state.filling {
+        guard.lock_requested(id);
     }
     let expires = state.pending.as_ref().and_then(|pending| {
         pending
