@@ -1,15 +1,19 @@
 //! An explicitly requested write to a verified macOS accessibility field.
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use super::Destination;
+use super::{Destination, WritePermit, checked_write};
 
 use core_foundation::base::{CFType, CFTypeID, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::string::{CFString, CFStringRef};
 use futures::channel::mpsc::UnboundedSender;
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
+use rbw_desktop_core::Secret;
 
 type AxRef = CFTypeRef;
 
@@ -35,6 +39,7 @@ pub enum TargetError {
     Unsupported,
     Changed,
     Expired,
+    Revoked,
     Failed,
 }
 
@@ -45,6 +50,7 @@ impl TargetError {
             Self::Unsupported => "Focus a supported native password field to use Autofill.",
             Self::Changed => "Autofill cancelled because the target changed.",
             Self::Expired => "Autofill expired. Start again in the target application.",
+            Self::Revoked => "Autofill cancelled because the source account changed.",
             Self::Failed => "The application did not accept the password.",
         }
     }
@@ -64,9 +70,9 @@ struct RunningTarget {
     start: u64,
 }
 
-pub struct NativeTarget(Focus<CFType>);
+struct NativeField(Focus<CFType>);
 
-impl NativeTarget {
+impl NativeField {
     pub fn capture() -> Result<Self, TargetError> {
         // This preflight only queries the grant and never opens Settings.
         if unsafe { AXIsProcessTrusted() } == 0 {
@@ -103,9 +109,7 @@ impl NativeTarget {
     pub fn label(&self) -> String {
         format!("Screen Sharing · {}", self.0.peer)
     }
-}
 
-impl Destination for NativeTarget {
     fn validate(&self) -> Result<(), TargetError> {
         let fresh = Self::capture().map_err(|error| match error {
             TargetError::Permission => error,
@@ -114,12 +118,15 @@ impl Destination for NativeTarget {
         validate_focus(&self.0, &fresh.0)
     }
 
-    fn write_verified(&self, value: &str, expires: Instant) -> Result<(), TargetError> {
+    fn write_verified(
+        &self,
+        value: &str,
+        expires: Instant,
+        permit: &WritePermit,
+    ) -> Result<(), TargetError> {
         let attribute = CFString::new("AXValue");
         let value = CFString::new(value);
-        if Instant::now() >= expires {
-            return Err(TargetError::Expired);
-        }
+        permit.check(expires, Instant::now())?;
         let status = unsafe {
             AXUIElementSetAttributeValue(
                 self.0.field.as_CFTypeRef(),
@@ -132,6 +139,141 @@ impl Destination for NativeTarget {
         } else {
             Err(TargetError::Failed)
         }
+    }
+}
+
+// AX element references remain on this thread. App code receives only the
+// label and a ticket for that exact capture, so no CF object crosses threads.
+type Capture = Option<(Instant, NativeField)>;
+type Job<S> = Box<dyn FnOnce(&mut S) + Send>;
+
+struct Worker<S>(mpsc::Sender<Job<S>>);
+
+impl<S: 'static> Worker<S> {
+    fn new(initial: impl FnOnce() -> S + Send + 'static) -> std::io::Result<Self> {
+        let (send, receive) = mpsc::channel::<Job<S>>();
+        thread::Builder::new()
+            .name("Fastwarden Autofill Accessibility".into())
+            .spawn(move || {
+                let mut state = initial();
+                while let Ok(job) = receive.recv() {
+                    autoreleasepool(|_| job(&mut state));
+                }
+            })?;
+        Ok(Self(send))
+    }
+
+    fn enqueue<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut S) -> Result<T, TargetError> + Send + 'static,
+    ) -> Result<mpsc::Receiver<Result<T, TargetError>>, TargetError> {
+        let (send, receive) = mpsc::sync_channel(1);
+        self.0
+            .send(Box::new(move |state| {
+                let _ = send.send(run(state));
+            }))
+            .map_err(|_| TargetError::Failed)?;
+        Ok(receive)
+    }
+
+    fn on_worker<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut S) -> Result<T, TargetError> + Send + 'static,
+    ) -> Result<T, TargetError> {
+        self.enqueue(run)?.recv().map_err(|_| TargetError::Failed)?
+    }
+}
+
+pub(super) struct Accessibility(Worker<Capture>);
+
+impl Clone for Accessibility {
+    fn clone(&self) -> Self {
+        Self(Worker(self.0.0.clone()))
+    }
+}
+
+impl Accessibility {
+    pub(super) fn new() -> std::io::Result<Self> {
+        Worker::new(|| None).map(Self)
+    }
+
+    /// Waits on the accessibility worker. Call from the background executor.
+    pub(super) fn capture(&self, expires: Instant) -> Result<NativeTarget, TargetError> {
+        let label = self.0.on_worker(move |state| {
+            *state = None;
+            let target = NativeField::capture()?;
+            let label = target.label();
+            *state = Some((expires, target));
+            Ok(label)
+        })?;
+        Ok(NativeTarget {
+            accessibility: self.clone(),
+            expires,
+            label,
+        })
+    }
+}
+
+pub(super) struct NativeTarget {
+    accessibility: Accessibility,
+    expires: Instant,
+    label: String,
+}
+
+impl NativeTarget {
+    pub(super) fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn on_capture<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&NativeField) -> Result<T, TargetError> + Send + 'static,
+    ) -> Result<T, TargetError> {
+        let expires = self.expires;
+        self.accessibility.0.on_worker(move |state| {
+            let (ticket, target) = state.as_ref().ok_or(TargetError::Changed)?;
+            if *ticket == expires {
+                run(target)
+            } else {
+                Err(TargetError::Changed)
+            }
+        })
+    }
+}
+
+impl Drop for NativeTarget {
+    fn drop(&mut self) {
+        let expires = self.expires;
+        let _ = self.accessibility.0.enqueue(move |state| {
+            if state.as_ref().is_some_and(|(ticket, _)| *ticket == expires) {
+                *state = None;
+            }
+            Ok(())
+        });
+    }
+}
+
+impl Destination for NativeTarget {
+    fn validate(&self) -> Result<(), TargetError> {
+        self.on_capture(NativeField::validate)
+    }
+
+    fn deliver(
+        &self,
+        password: Secret,
+        expires: Instant,
+        permit: WritePermit,
+        _now: impl Fn() -> Instant,
+    ) -> Result<(), TargetError> {
+        self.on_capture(move |target| {
+            checked_write(
+                expires,
+                &permit,
+                Instant::now,
+                || target.validate(),
+                || target.write_verified(password.expose(), expires, &permit),
+            )
+        })
     }
 }
 
@@ -442,7 +584,12 @@ unsafe extern "C" fn handle_hotkey(_: EventRef, event: EventRef, data: *mut c_vo
 
 #[cfg(test)]
 mod tests {
-    use super::{Focus, RunningTarget, TargetError, supported_app, validate_focus, visible_peer};
+    use super::{
+        Focus, RunningTarget, TargetError, Worker, WritePermit, checked_write, supported_app,
+        validate_focus, visible_peer,
+    };
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     fn fixture(pid: i32, start: u64, window: u16, field: u16) -> Focus<u16> {
         Focus {
@@ -468,6 +615,42 @@ mod tests {
         ] {
             assert_eq!(validate_focus(&saved, &other), Err(TargetError::Changed));
         }
+    }
+
+    #[test]
+    fn a_slow_worker_allows_source_revocation_before_writing() {
+        let worker = Worker::new(|| ()).unwrap();
+        let permit = WritePermit::default();
+        let job_permit = permit.clone();
+        let (entered, waiting) = mpsc::sync_channel(0);
+        let (resume, blocked) = mpsc::sync_channel(0);
+        let result = worker
+            .enqueue(move |_| {
+                checked_write(
+                    Instant::now() + Duration::from_secs(5),
+                    &job_permit,
+                    Instant::now,
+                    || {
+                        entered.send(()).map_err(|_| TargetError::Failed)?;
+                        blocked
+                            .recv_timeout(Duration::from_secs(5))
+                            .map_err(|_| TargetError::Failed)
+                    },
+                    || panic!("a revoked permit must not write"),
+                )
+            })
+            .unwrap();
+
+        // The worker is blocked in validation. The caller still observes a
+        // source lock and revokes before the worker is allowed to continue.
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        permit.revoke();
+        resume.send(()).unwrap();
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(TargetError::Revoked),
+        );
     }
 
     #[test]

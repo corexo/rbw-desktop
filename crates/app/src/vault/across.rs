@@ -5,6 +5,8 @@ use gpui::{
 };
 use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
 use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
+#[cfg(all(target_os = "macos", feature = "native-autofill"))]
+use rbw_desktop_ui::{ButtonStyle, button};
 
 #[cfg(all(target_os = "macos", feature = "native-autofill"))]
 use std::time::Instant;
@@ -253,10 +255,13 @@ impl VaultView {
             {
                 autofill::choose(
                     expires,
-                    owner.clone(),
-                    row.item.summary.id.clone(),
-                    row.item.summary.name.to_string(),
-                    account_label(owner, &self.accounts),
+                    autofill::Selection {
+                        account: owner.clone(),
+                        item: row.item.summary.id.clone(),
+                        name: row.item.summary.name.to_string(),
+                        owner: account_label(owner, &self.accounts),
+                    },
+                    self.list_focus.clone(),
                     _window,
                     cx,
                 );
@@ -266,11 +271,70 @@ impl VaultView {
         cx.emit(request);
     }
 
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    fn render_prepared_autofill(
+        &self,
+        entry: String,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (height, fill) = (theme.metrics.toolbar_height, theme.colors.list);
+        let toolbar = chrome::drag_region(
+            "prepared-autofill-toolbar",
+            div()
+                .h(height)
+                .flex()
+                .items_center()
+                .px(px(12.))
+                .child(div().flex_1().child("Autofill Ready"))
+                .children(chrome::window_buttons(chrome::Side::End, window, cx)),
+            window,
+            cx,
+        );
+        div()
+            .key_context("AccountSearch")
+            .track_focus(&self.list_focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(fill)
+            .child(toolbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .child(entry)
+                    .child(target)
+                    .child("Return to the same password field and press ⌘⇧⌥F again.")
+                    .child(
+                        button("cancel-prepared-autofill")
+                            .label("Cancel Autofill")
+                            .style(ButtonStyle::Normal)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_autofill(cx);
+                                this.find(&super::Find, window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_across(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        if let Some(expires) = self.across.as_ref().and_then(|across| across.autofill)
+            && let Some(entry) = autofill::confirmed_label(expires, cx)
+            && let Some(target) = autofill::target_name(expires, cx)
+        {
+            return self.render_prepared_autofill(entry, target, window, cx);
+        }
         let theme = cx.theme();
         let (height, fill, secondary) = (
             theme.metrics.toolbar_height,

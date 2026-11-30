@@ -3,12 +3,14 @@
 #[path = "autofill_macos.rs"]
 mod macos;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::unbounded;
-use gpui::{App, Global, Subscription, Task, Window};
-use rbw_desktop_core::{Account, Backend, Error, ItemContent, ItemId, Secret};
+use gpui::{App, AppContext as _, FocusHandle, Global, Subscription, Task, Window};
+use rbw_desktop_core::{Account, AccountId, Backend, Error, ItemContent, ItemId, Secret};
 use rbw_desktop_ui::Confirmation;
 
 use crate::accounts::{Accounts, read_from_unlocked_profile, same_unlocked_profile};
@@ -17,17 +19,57 @@ use crate::{alerts, backend, window};
 const LIFETIME: Duration = Duration::from_secs(30);
 
 #[derive(Clone, PartialEq, Eq)]
-struct Selection {
-    account: Account,
-    item: ItemId,
+pub(crate) struct Selection {
+    pub account: Account,
+    pub item: ItemId,
+    pub name: String,
+    pub owner: String,
 }
 
 use macos::TargetError;
 
 trait Destination {
     fn validate(&self) -> Result<(), TargetError>;
-    /// Called only after final validation of the destination.
-    fn write_verified(&self, value: &str, expires: Instant) -> Result<(), TargetError>;
+
+    fn deliver(
+        &self,
+        password: Secret,
+        expires: Instant,
+        permit: WritePermit,
+        now: impl Fn() -> Instant,
+    ) -> Result<(), TargetError>;
+}
+
+#[derive(Clone, Default)]
+struct WritePermit(Arc<AtomicBool>);
+
+impl WritePermit {
+    fn revoke(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn check(&self, expires: Instant, now: Instant) -> Result<(), TargetError> {
+        if self.0.load(Ordering::Acquire) {
+            Err(TargetError::Revoked)
+        } else if now >= expires {
+            Err(TargetError::Expired)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn checked_write(
+    expires: Instant,
+    permit: &WritePermit,
+    now: impl Fn() -> Instant,
+    validate: impl FnOnce() -> Result<(), TargetError>,
+    write: impl FnOnce() -> Result<(), TargetError>,
+) -> Result<(), TargetError> {
+    permit.check(expires, now())?;
+    validate()?;
+    permit.check(expires, now())?;
+    write()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +123,7 @@ impl<T: Destination> Pending<T> {
     }
 
     fn select(&mut self, expires: Instant, selected: Selection, now: Instant) -> bool {
-        if self.expires != expires || now >= expires || matches!(self.stage, Stage::Confirmed(_)) {
+        if self.expires != expires || now >= expires {
             return false;
         }
         self.stage = Stage::Selected(selected);
@@ -103,6 +145,13 @@ impl<T: Destination> Pending<T> {
         match &self.stage {
             Stage::Choosing => None,
             Stage::Selected(selection) | Stage::Confirmed(selection) => Some(selection),
+        }
+    }
+
+    fn confirmed(&self) -> Option<&Selection> {
+        match &self.stage {
+            Stage::Confirmed(selection) => Some(selection),
+            _ => None,
         }
     }
 
@@ -133,21 +182,13 @@ impl<T: Destination> Delivery<T> {
     fn finish(
         self,
         password: rbw_desktop_core::Result<Secret>,
-        owner_unlocked: bool,
+        permit: WritePermit,
         now: impl Fn() -> Instant,
     ) -> Result<(), Abort> {
-        check_deadline(self.expires, now())?;
-        if !owner_unlocked {
-            return Err(Abort::Locked);
-        }
+        permit.check(self.expires, now()).map_err(Abort::Target)?;
         let password = password.map_err(Abort::from_read_error)?;
-        // The source read runs asynchronously; establish that the currently
-        // focused native destination is still the requested one, then check
-        // the deadline once more in case accessibility queries took time.
-        self.target.validate().map_err(Abort::Target)?;
-        check_deadline(self.expires, now())?;
         self.target
-            .write_verified(password.expose(), self.expires)
+            .deliver(password, self.expires, permit, now)
             .map_err(Abort::Target)
     }
 }
@@ -161,6 +202,8 @@ fn check_deadline(expires: Instant, now: Instant) -> Result<(), Abort> {
 }
 
 struct Autofill {
+    accessibility: macos::Accessibility,
+    capturing: bool,
     pending: Option<Pending<macos::NativeTarget>>,
     filling: Option<SourceGuard>,
     _accounts: Subscription,
@@ -172,16 +215,27 @@ impl Global for Autofill {}
 
 struct SourceGuard {
     account: Account,
-    revoked: bool,
+    permit: WritePermit,
+}
+
+impl Drop for SourceGuard {
+    fn drop(&mut self) {
+        self.permit.revoke();
+    }
 }
 
 impl SourceGuard {
-    fn observe(&mut self, unlocked: bool) {
-        self.revoked |= !unlocked;
+    fn observe(&self, unlocked: bool) {
+        if !unlocked {
+            self.permit.revoke();
+        }
     }
 }
 
 pub fn init(cx: &mut App) {
+    let Ok(accessibility) = macos::Accessibility::new() else {
+        return;
+    };
     let (send, mut received) = unbounded();
     let hotkey = match macos::Hotkey::register(send) {
         Ok(hotkey) => hotkey,
@@ -214,12 +268,14 @@ pub fn init(cx: &mut App) {
             clear_chooser(expires, cx);
         }
         if let Some(unlocked) = source
-            && let Some(guard) = &mut cx.global_mut::<Autofill>().filling
+            && let Some(guard) = &cx.global::<Autofill>().filling
         {
             guard.observe(unlocked);
         }
     });
     cx.set_global(Autofill {
+        accessibility,
+        capturing: false,
         pending: None,
         filling: None,
         _accounts: accounts,
@@ -229,28 +285,47 @@ pub fn init(cx: &mut App) {
 }
 
 fn on_shortcut(cx: &mut App) {
-    if cx.global::<Autofill>().filling.is_some() {
+    let state = cx.global::<Autofill>();
+    if state.capturing || state.filling.is_some() {
         return;
     }
     if let Some(pending) = cx.global_mut::<Autofill>().pending.take() {
         clear_chooser(pending.expires, cx);
-        match pending.begin(Instant::now()) {
-            Ok(delivery) => fill(delivery, cx),
-            Err(error) => notify(error.message(), cx),
+        if let Some(owner) = pending
+            .confirmed()
+            .map(|selection| selection.account.clone())
+        {
+            begin_fill(pending, owner, cx);
+        } else {
+            notify(Abort::Unconfirmed.message(), cx);
         }
         return;
     }
 
-    let pending = match Pending::authorize(macos::NativeTarget::capture(), Instant::now()) {
-        Ok(pending) => pending,
-        Err(error) => {
-            window::with_main_window(cx, move |_, window, cx| {
-                alerts::toast(error.message(), window, cx);
-            });
-            cx.activate(true);
-            return;
-        }
-    };
+    let started = Instant::now();
+    let accessibility = cx.global::<Autofill>().accessibility.clone();
+    cx.global_mut::<Autofill>().capturing = true;
+    let capture = cx.background_spawn(async move { accessibility.capture(started + LIFETIME) });
+    cx.spawn(async move |cx| {
+        let capture = capture.await;
+        cx.update(|cx| {
+            cx.global_mut::<Autofill>().capturing = false;
+            match Pending::authorize(capture, started) {
+                Ok(pending) if Instant::now() < pending.expires => show_chooser(pending, cx),
+                Ok(_) => notify(TargetError::Expired.message(), cx),
+                Err(error) => {
+                    window::with_main_window(cx, move |_, window, cx| {
+                        alerts::toast(error.message(), window, cx);
+                    });
+                    cx.activate(true);
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+fn show_chooser(pending: Pending<macos::NativeTarget>, cx: &mut App) {
     let expires = pending.expires;
     cx.global_mut::<Autofill>().pending = Some(pending);
     window::with_main_window(cx, move |window_view, window, cx| {
@@ -258,7 +333,8 @@ fn on_shortcut(cx: &mut App) {
     });
     cx.activate(true);
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(LIFETIME).await;
+        let remaining = expires.saturating_duration_since(Instant::now());
+        cx.background_executor().timer(remaining).await;
         cx.update(|cx| {
             cancel(expires, cx);
             clear_chooser(expires, cx);
@@ -272,7 +348,16 @@ pub fn target_name(expires: Instant, cx: &App) -> Option<String> {
         .pending
         .as_ref()
         .filter(|pending| pending.expires == expires && Instant::now() < expires)
-        .map(|pending| pending.target.label())
+        .map(|pending| pending.target.label().to_owned())
+}
+
+pub fn confirmed_label(expires: Instant, cx: &App) -> Option<String> {
+    let pending = cx.try_global::<Autofill>()?.pending.as_ref()?;
+    if pending.expires != expires || Instant::now() >= expires {
+        return None;
+    }
+    let selection = pending.confirmed()?;
+    Some(format!("{} · {}", selection.name, selection.owner))
 }
 
 fn revoke<T>(pending: &mut Option<Pending<T>>, expires: Instant) {
@@ -290,6 +375,29 @@ pub fn cancel(expires: Instant, cx: &mut App) {
     }
 }
 
+pub fn account_lock_requested(id: &AccountId, cx: &mut App) {
+    let Some(state) = cx.try_global::<Autofill>() else {
+        return;
+    };
+    if let Some(guard) = state
+        .filling
+        .as_ref()
+        .filter(|guard| guard.account.id == *id)
+    {
+        guard.permit.revoke();
+    }
+    let expires = state.pending.as_ref().and_then(|pending| {
+        pending
+            .selection()
+            .filter(|selection| selection.account.id == *id)
+            .map(|_| pending.expires)
+    });
+    if let Some(expires) = expires {
+        cancel(expires, cx);
+        cx.defer(move |cx| clear_chooser(expires, cx));
+    }
+}
+
 fn clear_chooser(expires: Instant, cx: &mut App) {
     if let Some((handle, main)) = window::find_window::<window::MainWindow>(cx) {
         handle
@@ -302,14 +410,11 @@ fn clear_chooser(expires: Instant, cx: &mut App) {
 
 pub fn choose(
     expires: Instant,
-    account: Account,
-    item: ItemId,
-    name: String,
-    owner: String,
+    selection: Selection,
+    prepared_focus: FocusHandle,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let selection = Selection { account, item };
     let Some(target) = target_name(expires, cx) else {
         alerts::toast(
             "Autofill expired. Start again in the target application.",
@@ -330,7 +435,8 @@ pub fn choose(
         Confirmation {
             title: format!("Fill Password in {target}?").into(),
             message: format!(
-                "Use {name} from {owner}. Return to the same password field and press ⌘⇧⌥F again."
+                "Use {} from {}. Return to the same password field and press ⌘⇧⌥F again.",
+                selection.name, selection.owner,
             )
             .into(),
             confirm: "Prepare Autofill".into(),
@@ -345,42 +451,63 @@ pub fn choose(
                 .as_mut()
                 .is_some_and(|pending| pending.confirm(expires, &selection, Instant::now()))
             {
+                window.focus(&prepared_focus, cx);
                 window.refresh();
             } else {
-                alerts::toast(
-                    "Autofill expired. Start again in the target application.",
-                    window,
-                    cx,
-                );
+                alerts::toast("Autofill selection changed or expired.", window, cx);
             }
         },
     );
 }
 
-fn fill(delivery: Delivery<macos::NativeTarget>, cx: &mut App) {
+fn begin_fill(pending: Pending<macos::NativeTarget>, owner: Account, cx: &mut App) {
+    let permit = WritePermit::default();
     cx.global_mut::<Autofill>().filling = Some(SourceGuard {
-        account: delivery.selection.account.clone(),
-        revoked: false,
+        account: owner,
+        permit: permit.clone(),
     });
-    let selection = delivery.selection.clone();
-    let password = backend::call(cx, move |backend| selection.read(backend));
+    let precheck = cx.background_spawn(async move { pending.begin(Instant::now()) });
     cx.spawn(async move |cx| {
-        let password = password.await;
+        let result = async {
+            let delivery = precheck.await?;
+            let password = cx.update(|cx| {
+                check_source(&delivery, &permit, cx)?;
+                let selection = delivery.selection.clone();
+                Ok(backend::call(cx, move |backend| selection.read(backend)))
+            })?;
+            let password = password.await;
+            cx.update(|cx| check_source(&delivery, &permit, cx))?;
+            cx.background_executor()
+                .spawn(async move { delivery.finish(password, permit, Instant::now) })
+                .await
+        }
+        .await;
         cx.update(|cx| {
-            let Some(mut guard) = cx.global_mut::<Autofill>().filling.take() else {
-                return;
-            };
-            let owner_unlocked = Accounts::global(cx)
-                .read(cx)
-                .get(&delivery.selection.account.id)
-                .is_some_and(|current| same_unlocked_profile(&delivery.selection.account, current));
-            guard.observe(owner_unlocked);
-            if let Err(error) = delivery.finish(password, !guard.revoked, Instant::now) {
+            cx.global_mut::<Autofill>().filling = None;
+            if let Err(error) = result {
                 notify(error.message(), cx);
             }
         });
     })
     .detach();
+}
+
+fn check_source(
+    delivery: &Delivery<macos::NativeTarget>,
+    permit: &WritePermit,
+    cx: &App,
+) -> Result<(), Abort> {
+    let expected = &delivery.selection.account;
+    if !Accounts::global(cx)
+        .read(cx)
+        .get(&expected.id)
+        .is_some_and(|current| same_unlocked_profile(expected, current))
+    {
+        permit.revoke();
+    }
+    permit
+        .check(delivery.expires, Instant::now())
+        .map_err(Abort::Target)
 }
 
 impl Selection {
@@ -427,10 +554,24 @@ mod tests {
             self.status.get()
         }
 
-        fn write_verified(&self, value: &str, _: Instant) -> Result<(), TargetError> {
-            assert!(value == "synthetic-password");
-            self.writes.set(self.writes.get() + 1);
-            Ok(())
+        fn deliver(
+            &self,
+            password: Secret,
+            expires: Instant,
+            permit: WritePermit,
+            now: impl Fn() -> Instant,
+        ) -> Result<(), TargetError> {
+            checked_write(
+                expires,
+                &permit,
+                now,
+                || self.validate(),
+                || {
+                    assert!(password.expose() == "synthetic-password");
+                    self.writes.set(self.writes.get() + 1);
+                    Ok(())
+                },
+            )
         }
     }
 
@@ -455,6 +596,8 @@ mod tests {
         let selection = Selection {
             account: backend.account(&account).unwrap(),
             item: id,
+            name: "Synthetic Login".into(),
+            owner: "Test Account".into(),
         };
         let reads = Cell::new(0);
         let writes = Cell::new(0);
@@ -518,7 +661,10 @@ mod tests {
 
         let allowed = confirmed().begin(now).unwrap();
         let password = fetch(&allowed);
-        assert_eq!(allowed.finish(password, true, || now), Ok(()));
+        assert_eq!(
+            allowed.finish(password, WritePermit::default(), || now),
+            Ok(())
+        );
         assert_eq!((reads.get(), writes.get()), (1, 1));
 
         for failure in [TargetError::Permission, TargetError::Changed] {
@@ -526,7 +672,7 @@ mod tests {
             let password = fetch(&delivery);
             status.set(Err(failure));
             assert_eq!(
-                delivery.finish(password, true, || now),
+                delivery.finish(password, WritePermit::default(), || now),
                 Err(Abort::Target(failure))
             );
             status.set(Ok(()));
@@ -535,24 +681,71 @@ mod tests {
         let delivery = confirmed().begin(now).unwrap();
         let password = fetch(&delivery);
         let deadline = delivery.expires;
-        let clock = Cell::new(now);
+        let clock_reads = Cell::new(0);
         assert_eq!(
-            delivery.finish(password, true, || clock.replace(deadline)),
+            delivery.finish(password, WritePermit::default(), || {
+                let read = clock_reads.get();
+                clock_reads.set(read + 1);
+                if read < 2 { now } else { deadline }
+            }),
             Err(Abort::Target(TargetError::Expired)),
         );
         let delivery = confirmed().begin(now).unwrap();
-        let mut guard = SourceGuard {
+        let guard = SourceGuard {
             account: selection.account.clone(),
-            revoked: false,
+            permit: WritePermit::default(),
         };
         let password = fetch(&delivery);
         guard.observe(false);
         guard.observe(true);
         assert_eq!(
-            delivery.finish(password, !guard.revoked, || now),
-            Err(Abort::Locked)
+            delivery.finish(password, guard.permit.clone(), || now),
+            Err(Abort::Target(TargetError::Revoked))
         );
         assert_eq!((reads.get(), writes.get()), (5, 1));
+    }
+
+    #[test]
+    fn a_replacement_choice_revokes_the_first_preparation() {
+        let backend = FakeBackend::new();
+        let account = backend.accounts().unwrap()[0].clone();
+        let first = Selection {
+            account,
+            item: ItemId("first".into()),
+            name: "First Login".into(),
+            owner: "Test Account".into(),
+        };
+        let second = Selection {
+            item: ItemId("second".into()),
+            name: "Second Login".into(),
+            ..first.clone()
+        };
+        let status = Cell::new(Ok(()));
+        let writes = Cell::new(0);
+        let now = Instant::now();
+        let target = || TestDestination {
+            status: &status,
+            writes: &writes,
+        };
+        let prepare_then_replace = || {
+            let mut pending = Pending::authorize(Ok(target()), now).unwrap();
+            assert!(pending.select(pending.expires, first.clone(), now));
+            assert!(pending.confirm(pending.expires, &first, now));
+            assert!(pending.select(pending.expires, second.clone(), now));
+            assert!(!pending.confirm(pending.expires, &first, now));
+            assert!(pending.confirmed().is_none());
+            pending
+        };
+
+        assert!(matches!(
+            prepare_then_replace().begin(now),
+            Err(Abort::Unconfirmed)
+        ));
+        let mut pending = prepare_then_replace();
+        assert!(pending.confirm(pending.expires, &second, now));
+        let delivery = pending.begin(now).unwrap();
+        assert!(delivery.selection == second);
+        assert_eq!(writes.get(), 0);
     }
 
     #[test]
@@ -583,6 +776,8 @@ mod tests {
         let selection = Selection {
             account: backend.account(second).unwrap(),
             item: duplicate.id.clone(),
+            name: "Synthetic Login".into(),
+            owner: "Second Test Account".into(),
         };
         let password = selection.read(&backend).unwrap();
         assert!(password.expose() == "mock-second");
@@ -607,6 +802,8 @@ mod tests {
         let selection = Selection {
             account: backend.account(&account).unwrap(),
             item: item.id,
+            name: "Protected Login".into(),
+            owner: "Test Account".into(),
         };
         assert!(matches!(
             selection.read(&backend),

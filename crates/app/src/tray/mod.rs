@@ -178,6 +178,8 @@ impl MenuBar {
                 let Some(account) = Accounts::global(cx).read(cx).current().cloned() else {
                     return;
                 };
+                #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+                crate::autofill::account_lock_requested(&account.id, cx);
                 let locking = backend::call(cx, move |backend| backend.lock(&account.id));
                 cx.spawn(async move |_, cx| match locking.await {
                     Ok(()) => cx.update(accounts::refresh),

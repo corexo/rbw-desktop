@@ -92,6 +92,12 @@ const OTHER_CHOICES_ROWS: usize = 200;
 struct ListDivider;
 
 pub fn init(cx: &mut App) {
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        ClearSearch,
+        Some("AccountSearch"),
+    )]);
     cx.bind_keys([
         KeyBinding::new(secondary!("n"), NewItem, Some(CONTEXT)),
         KeyBinding::new(secondary!("e"), EditItem, Some(CONTEXT)),
@@ -1149,6 +1155,8 @@ impl VaultView {
         #[cfg(all(target_os = "macos", feature = "native-autofill"))]
         self.dismiss_autofill(cx);
         let account = self.account_id();
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        crate::autofill::account_lock_requested(&account, cx);
         let locked = account.clone();
         self.lock_task = backend::request(
             cx,
