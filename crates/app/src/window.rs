@@ -818,7 +818,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             first.update(cx, |vault, cx| {
-                vault.select_test_result(&accounts[1].id, &duplicate.id);
+                vault.select_test_result(&accounts[1].id, &duplicate.id, cx);
                 vault.open_selected_across(cx)
             })
         });
@@ -874,7 +874,9 @@ mod tests {
         cx.update(|window, cx| start.update(cx, |vault, cx| vault.show_across(window, cx)));
         cx.run_until_parked();
         cx.update(|_, cx| {
-            start.update(cx, |vault, _| vault.select_test_result(&owner.id, &target))
+            start.update(cx, |vault, cx| {
+                vault.select_test_result(&owner.id, &target, cx)
+            })
         });
         cx.dispatch_action(crate::vault::CopyCode);
         cx.run_until_parked();
@@ -900,5 +902,49 @@ mod tests {
                 (prompt, 3)
             )
         });
+    }
+
+    #[test]
+    fn combined_menu_offers_copy_code_only_for_a_selected_code() {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        let account = fake.accounts().unwrap().remove(0);
+        fake.unlock_now(&account.id);
+        let items = fake.items(&account.id).unwrap();
+        let with_code = items.iter().find(|item| item.has_code).unwrap();
+        let without_code = items.iter().find(|item| !item.has_code).unwrap();
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(account.id.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let vault = cx.update(|window, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected vault")
+            };
+            let vault = vault.clone();
+            vault.update(cx, |vault, cx| vault.show_across(window, cx));
+            vault
+        });
+        cx.run_until_parked();
+        for (item, enabled) in [(without_code, false), (with_code, true)] {
+            cx.update(|_, cx| {
+                vault.update(cx, |vault, cx| {
+                    vault.select_test_result(&account.id, &item.id, cx)
+                })
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(
+                    window.is_action_available(&crate::vault::CopyCode, cx),
+                    enabled
+                )
+            });
+        }
+        cx.simulate_keystrokes("q z q z q z");
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(!window.is_action_available(&crate::vault::CopyCode, cx)));
     }
 }

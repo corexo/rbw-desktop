@@ -83,7 +83,12 @@ impl Across {
 
 impl VaultView {
     #[cfg(all(test, feature = "headless-tests"))]
-    pub(crate) fn select_test_result(&mut self, owner: &AccountId, item: &ItemId) {
+    pub(crate) fn select_test_result(
+        &mut self,
+        owner: &AccountId,
+        item: &ItemId,
+        cx: &mut Context<Self>,
+    ) {
         let across = self.across.as_mut().unwrap();
         let index = across.index.as_ref().unwrap();
         across.selected = Some(
@@ -96,6 +101,7 @@ impl VaultView {
                 })
                 .unwrap(),
         );
+        cx.notify();
     }
 
     pub(crate) fn show_across(&mut self, window: &mut Window, cx: &mut Context<Self>) {

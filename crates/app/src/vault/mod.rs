@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use gpui::base::input::{InputEvent, InputState};
+use gpui::prelude::FluentBuilder as _;
+
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, DragMoveEvent, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
@@ -1414,7 +1416,11 @@ impl Render for VaultView {
         if self.across.is_some() {
             return div()
                 .key_context(CONTEXT)
-                .on_action(cx.listener(Self::copy_selected_across_code))
+                .when(
+                    self.selected_across_row()
+                        .is_some_and(|row| row.item.summary.has_code),
+                    |this| this.on_action(cx.listener(Self::copy_selected_across_code)),
+                )
                 .on_action(cx.listener(Self::find))
                 .on_action(cx.listener(Self::clear_search))
                 .on_action(cx.listener(Self::sync))
