@@ -809,17 +809,20 @@ impl QuickPanel {
         };
         self.locking = true;
         let locked = account.clone();
-        let lock = accounts::lock_request(account, cx);
-        self.lock_task = backend::request(cx, lock, move |this, result, cx| {
-            this.locking = false;
-            match result {
-                Ok(()) => {
-                    vault_cache::clear_account(&locked, cx);
-                    accounts::refresh(cx);
+        self.lock_task = backend::request(
+            cx,
+            move |backend| backend.lock(&account),
+            move |this, result, cx| {
+                this.locking = false;
+                match result {
+                    Ok(()) => {
+                        vault_cache::clear_account(&locked, cx);
+                        accounts::refresh(cx);
+                    }
+                    Err(error) => this.say(backend::describe(&error), cx),
                 }
-                Err(error) => this.say(backend::describe(&error), cx),
-            }
-        });
+            },
+        );
     }
 
     /// Unlocks with Touch ID, once at a time; the spinner keeps going until

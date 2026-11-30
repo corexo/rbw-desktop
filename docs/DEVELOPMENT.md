@@ -700,17 +700,19 @@ The macOS-only code is small and type-checked from Linux by
 Everything else, the macOS look included, is the code Linux runs and is
 checked with `RBW_DESKTOP_THEME=macos-light` / `macos-dark` screenshots.
 
-### Experimental native autofill
+### Experimental macOS autofill preview
 
-On macOS, build and run with `cargo run --locked -p rbw-desktop --features native-autofill`. Quit any other Fastwarden instance before running the build so the shortcut goes to the test process. macOS Accessibility permission must be granted to the process that runs Fastwarden. It checks the permission without opening or changing Settings.
+On macOS, build and run with `cargo run --locked -p rbw-desktop --features native-autofill`. Quit any other Fastwarden instance before running the build so the shortcut goes to the test process. Keep an unlocked vault window open. macOS Accessibility permission must be granted to the process that runs Fastwarden. It checks the permission without opening or changing Settings.
 
 1. In Apple's Screen Sharing app, focus a writable native password field. Press **Command–Option–Shift–F**.
-2. Select an entry in Fastwarden. Its row shows which vault owns it. Confirm the destination and choose **Prepare Autofill**. The ready screen shows the prepared entry, owner and destination. Use **Cancel Autofill** or Escape to end the request. Start again at step 1 to choose another entry.
-3. Return to the same field and press **Command–Option–Shift–F** again within 30 seconds of the first press.
+2. Select an entry in Fastwarden. Its row shows which vault owns it. Choose **Prepare Target Check**. The ready screen shows the prepared entry, owner and destination. Use **Cancel Target Check** or Escape to end the request. Start again at step 1 to choose another entry.
+3. Return to the same field and press **Command–Option–Shift–F** again within 30 seconds of the first press. Fastwarden reports whether the target still matches.
 
-The experiment fills one password through macOS Accessibility. The target must be the system copy of Screen Sharing. The focused window must report a `vnc://host[:port]` document and show the same hostname in its title. Fastwarden displays this app-reported peer before confirmation and checks it again with the same window and field immediately before the write. A dialog that does not expose this information is unsupported. The integration with an actual Screen Sharing dialog has not been verified. Browser fields, other applications, username fields and verification codes are outside this experiment. Protected entries are unavailable in this experiment. The demo mode leaves the shortcut disabled. Use a disposable test vault and synthetic credentials when testing the integration manually.
+The preview uses entry labels and never fetches a password. It runs read-only macOS Accessibility calls on a worker. The target must be the system copy of Screen Sharing. The focused window must report a `vnc://host[:port]` document and show the same hostname and any explicit port in its title. This requirement remains unverified with an actual Screen Sharing dialog.
 
-The automated tests use fake vaults and synthetic field identities.
+The Accessibility setter has no way to bind a password write to the focus or VNC peer checked earlier. Fastwarden omits that write path. An Apple AuthenticationServices credential-provider extension can receive an OS-scoped request for a service. Such an extension requires its own engineering, entitlement and end-to-end testing. It would cover surfaces that use the system credential provider. [Apple credential-provider documentation](https://developer.apple.com/documentation/authenticationservices/ascredentialproviderviewcontroller/preparecredentiallist%28for%3A%29)
+
+The automated tests use fake vaults and synthetic field identities. They model delivery only for a hypothetical destination that binds the write to its identity.
 
 ```sh
 cargo test --locked -p rbw-desktop --features native-autofill autofill

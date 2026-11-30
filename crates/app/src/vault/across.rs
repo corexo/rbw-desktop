@@ -330,7 +330,7 @@ impl VaultView {
                 .flex()
                 .items_center()
                 .px(px(12.))
-                .child(div().flex_1().child("Autofill Ready"))
+                .child(div().flex_1().child("Target Check Ready"))
                 .children(chrome::window_buttons(chrome::Side::End, window, cx)),
             window,
             cx,
@@ -351,10 +351,10 @@ impl VaultView {
                     .p(px(12.))
                     .child(entry)
                     .child(target)
-                    .child("Return to the same password field and press ⌘⇧⌥F again.")
+                    .child("Return to the same password field and press ⌘⇧⌥F again. The preview does not read or fill the password.")
                     .child(
                         button("cancel-prepared-autofill")
-                            .label("Cancel Autofill")
+                            .label("Cancel Target Check")
                             .style(ButtonStyle::Normal)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dismiss_autofill(cx);
@@ -488,7 +488,7 @@ impl VaultView {
                 div()
                     .px(px(12.))
                     .py(px(6.))
-                    .child(format!("Fill Password in {target}")),
+                    .child(format!("Preview Autofill in {target}")),
             )
         });
         let result = div()

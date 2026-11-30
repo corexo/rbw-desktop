@@ -1,11 +1,11 @@
-//! An explicitly requested write to a verified macOS accessibility field.
+//! Read-only verification of an explicitly chosen macOS accessibility field.
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Destination, WritePermit, checked_write};
+use super::Destination;
 
 use core_foundation::base::{CFType, CFTypeID, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -13,7 +13,6 @@ use core_foundation::string::{CFString, CFStringRef};
 use futures::channel::mpsc::UnboundedSender;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
-use rbw_desktop_core::Secret;
 
 type AxRef = CFTypeRef;
 
@@ -30,7 +29,6 @@ unsafe extern "C" {
         value: *mut CFTypeRef,
     ) -> i32;
     fn AXUIElementIsAttributeSettable(element: AxRef, name: CFStringRef, yes: *mut u8) -> i32;
-    fn AXUIElementSetAttributeValue(element: AxRef, name: CFStringRef, value: CFTypeRef) -> i32;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,6 +37,7 @@ pub enum TargetError {
     Unsupported,
     Changed,
     Expired,
+    #[cfg(test)]
     Revoked,
     Failed,
 }
@@ -50,8 +49,9 @@ impl TargetError {
             Self::Unsupported => "Focus a supported native password field to use Autofill.",
             Self::Changed => "Autofill cancelled because the target changed.",
             Self::Expired => "Autofill expired. Start again in the target application.",
+            #[cfg(test)]
             Self::Revoked => "Autofill cancelled because the source account changed.",
-            Self::Failed => "The application did not accept the password.",
+            Self::Failed => "The macOS destination check could not finish.",
         }
     }
 }
@@ -116,29 +116,6 @@ impl NativeField {
             _ => TargetError::Changed,
         })?;
         validate_focus(&self.0, &fresh.0)
-    }
-
-    fn write_verified(
-        &self,
-        value: &str,
-        expires: Instant,
-        permit: &WritePermit,
-    ) -> Result<(), TargetError> {
-        let attribute = CFString::new("AXValue");
-        let value = CFString::new(value);
-        let _grant = permit.claim(expires, Instant::now)?;
-        let status = unsafe {
-            AXUIElementSetAttributeValue(
-                self.0.field.as_CFTypeRef(),
-                attribute.as_concrete_TypeRef(),
-                value.as_CFTypeRef(),
-            )
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(TargetError::Failed)
-        }
     }
 }
 
@@ -256,24 +233,6 @@ impl Drop for NativeTarget {
 impl Destination for NativeTarget {
     fn validate(&self) -> Result<(), TargetError> {
         self.on_capture(NativeField::validate)
-    }
-
-    fn deliver(
-        &self,
-        password: Secret,
-        expires: Instant,
-        permit: WritePermit,
-        _now: impl Fn() -> Instant,
-    ) -> Result<(), TargetError> {
-        self.on_capture(move |target| {
-            checked_write(
-                expires,
-                &permit,
-                Instant::now,
-                || target.validate(),
-                || target.write_verified(password.expose(), expires, &permit),
-            )
-        })
     }
 }
 
@@ -600,15 +559,14 @@ unsafe extern "C" fn handle_hotkey(_: EventRef, event: EventRef, data: *mut c_vo
 #[cfg(test)]
 mod tests {
     use super::{
-        Focus, RunningTarget, TargetError, Worker, WritePermit, checked_write, supported_app,
-        validate_focus, visible_peer,
+        Focus, RunningTarget, TargetError, Worker, supported_app, validate_focus, visible_peer,
     };
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use rbw_desktop_core::{Backend, FakeBackend};
 
-    use super::super::SourceGuard;
+    use super::super::{SourceGuard, WritePermit, checked_write};
 
     fn fixture(pid: i32, start: u64, window: u16, field: u16) -> Focus<u16> {
         Focus {

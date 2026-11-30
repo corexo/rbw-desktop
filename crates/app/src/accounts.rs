@@ -243,20 +243,6 @@ pub fn refresh_if_idle(cx: &mut App) {
     Accounts::global(cx).update(cx, |accounts, cx| accounts.refresh_if_idle(cx));
 }
 
-/// Builds a backend lock operation after revoking any pending native write.
-pub(crate) fn lock_request(
-    account: AccountId,
-    _cx: &mut App,
-) -> impl FnOnce(&dyn rbw_desktop_core::Backend) -> rbw_desktop_core::Result<()> + Send + use<> {
-    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
-    let finish_autofill = crate::autofill::account_lock_requested(&account, _cx);
-    move |backend| {
-        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
-        finish_autofill();
-        backend.lock(&account)
-    }
-}
-
 /// The accounts being signed out of, so that asking twice signs out once.
 #[derive(Default)]
 struct SigningOut(std::collections::HashSet<AccountId>);
@@ -287,14 +273,8 @@ pub fn sign_out(
         if !cx.default_global::<SigningOut>().0.insert(id.clone()) {
             return;
         }
-        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
-        let finish_autofill = crate::autofill::account_lock_requested(&id, cx);
         let removing = id.clone();
-        let removed = backend::call(cx, move |backend| {
-            #[cfg(all(target_os = "macos", feature = "native-autofill"))]
-            finish_autofill();
-            backend.remove_account(&removing)
-        });
+        let removed = backend::call(cx, move |backend| backend.remove_account(&removing));
         // The window that asked hears of a failure if it is still open.
         let asked = window.window_handle();
         cx.spawn(async move |cx| {

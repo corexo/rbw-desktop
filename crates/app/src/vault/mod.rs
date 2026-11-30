@@ -1013,8 +1013,8 @@ impl VaultView {
     fn clear_search(&mut self, _: &ClearSearch, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(all(target_os = "macos", feature = "native-autofill"))]
         if self.autofill_active() {
-            self.leave_across(cx);
-            window.focus(&self.list_focus, cx);
+            self.dismiss_autofill(cx);
+            self.find(&Find, window, cx);
             return;
         }
         if self.query(cx).is_empty() {
@@ -1168,18 +1168,21 @@ impl VaultView {
         self.dismiss_autofill(cx);
         let account = self.account_id();
         let locked = account.clone();
-        let lock = crate::accounts::lock_request(account, cx);
-        self.lock_task = backend::request(cx, lock, |this, result, cx| {
-            this.locking = false;
-            match result {
-                Ok(()) => {
-                    vault_cache::clear_account(&locked, cx);
-                    cx.emit(Request::Locked(locked));
-                    crate::accounts::refresh(cx);
+        self.lock_task = backend::request(
+            cx,
+            move |backend| backend.lock(&account),
+            |this, result, cx| {
+                this.locking = false;
+                match result {
+                    Ok(()) => {
+                        vault_cache::clear_account(&locked, cx);
+                        cx.emit(Request::Locked(locked));
+                        crate::accounts::refresh(cx);
+                    }
+                    Err(error) => this.show_error(&error, cx),
                 }
-                Err(error) => this.show_error(&error, cx),
-            }
-        });
+            },
+        );
     }
 
     fn delete_selected(&mut self, _: &DeleteItem, window: &mut Window, cx: &mut Context<Self>) {
