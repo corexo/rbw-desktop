@@ -740,3 +740,88 @@ impl Render for MainWindow {
         chrome::window_frame(content, window, cx)
     }
 }
+
+#[cfg(all(test, feature = "headless-tests"))]
+mod tests {
+    use super::*;
+    use rbw_desktop_core::{Backend, FakeBackend, ItemContent};
+
+    #[test]
+    fn opening_the_second_duplicate_displays_the_second_accounts_details() {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        let accounts = fake.accounts().unwrap();
+        for account in &accounts {
+            fake.unlock_now(&account.id);
+            fake.add_logins(&account.id, 1);
+        }
+        let accounts = fake.accounts().unwrap();
+        let other_items = fake.items(&accounts[1].id).unwrap();
+        let duplicate = fake
+            .items(&accounts[0].id)
+            .unwrap()
+            .into_iter()
+            .find(|a| other_items.iter().any(|b| a.id == b.id && a.name == b.name))
+            .unwrap();
+        for (account, marker) in accounts.iter().zip(["first-owner", "second-owner"]) {
+            let mut item = fake.item(&account.id, &duplicate.id).unwrap();
+            let ItemContent::Login(login) = &mut item.data.content else {
+                panic!("expected login")
+            };
+            login.username = marker.into();
+            fake.edit_item(&account.id, &item.id, &item.data).unwrap();
+        }
+        let mut test = gpui::TestAppContext::single();
+        test.update(|cx| {
+            rbw_desktop_ui::init(cx);
+            crate::backend::init(fake.clone(), cx);
+            crate::clipboard::init(cx);
+            crate::icons::init(cx);
+            crate::preferences::init(cx);
+            crate::vault_cache::init(cx);
+            crate::accounts::init(cx);
+            crate::vault::init(cx);
+        });
+        let mut main = None;
+        let (_root, cx) = test.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainWindow::new(None, window, cx));
+            main = Some(view.clone());
+            gpui::base::Root::new(view, window, cx)
+        });
+        let main = main.unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(accounts[0].id.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let first = cx.update(|_, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected first vault")
+            };
+            assert_eq!(vault.read(cx).account(), &accounts[0].id);
+            vault.clone()
+        });
+        cx.update(|_, cx| first.update(cx, |vault, cx| vault.load_across(cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            first.update(cx, |vault, cx| {
+                vault.open_test_result(&accounts[1].id, &duplicate.id, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected second vault")
+            };
+            let vault = vault.read(cx);
+            assert_eq!(vault.account(), &accounts[1].id);
+            let item = vault.shown_item(cx).unwrap();
+            assert_eq!(item.id, duplicate.id);
+            let ItemContent::Login(login) = &item.data.content else {
+                panic!("expected login")
+            };
+            assert_eq!(login.username, "second-owner");
+        });
+    }
+}

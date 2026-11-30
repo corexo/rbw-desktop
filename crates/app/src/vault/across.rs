@@ -82,7 +82,29 @@ impl Across {
 }
 
 impl VaultView {
-    pub(super) fn load_across(&mut self, cx: &mut Context<Self>) {
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn open_test_result(
+        &mut self,
+        owner: &AccountId,
+        item: &ItemId,
+        cx: &mut Context<Self>,
+    ) {
+        let across = self.across.as_mut().unwrap();
+        let index = across.index.as_ref().unwrap();
+        across.selected = Some(
+            across
+                .visible
+                .iter()
+                .position(|&i| {
+                    let row = &index.rows[i];
+                    row.account == *owner && row.item.summary.id == *item
+                })
+                .unwrap(),
+        );
+        self.open_selected_across(cx);
+    }
+
+    pub(crate) fn load_across(&mut self, cx: &mut Context<Self>) {
         let restore = self
             .across
             .as_ref()
