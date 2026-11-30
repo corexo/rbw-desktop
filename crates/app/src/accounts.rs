@@ -317,6 +317,34 @@ pub enum Request {
     Locked(AccountId),
 }
 
+/// A profile name may be reused after an account is removed.
+pub(crate) fn same_unlocked_profile(expected: &Account, current: &Account) -> bool {
+    current.id == expected.id
+        && current.state == LockState::Unlocked
+        && current.email == expected.email
+        && current.server == expected.server
+}
+
+/// rbw commands address a profile by name. Check its current identity before
+/// the command and before acting on its reply, including a re-prompt request.
+pub(crate) fn with_unlocked_profile<T>(
+    backend: &dyn rbw_desktop_core::Backend,
+    expected: &Account,
+    operation: impl FnOnce(&AccountId) -> rbw_desktop_core::Result<T>,
+) -> rbw_desktop_core::Result<T> {
+    let check = || {
+        if same_unlocked_profile(expected, &backend.account(&expected.id)?) {
+            Ok(())
+        } else {
+            Err(Error::Locked)
+        }
+    };
+    check()?;
+    let result = operation(&expected.id);
+    check()?;
+    result
+}
+
 /// How people know the server: its host name.
 pub(crate) fn server_name(server: &Server) -> String {
     match server {

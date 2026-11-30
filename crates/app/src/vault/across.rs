@@ -72,31 +72,38 @@ impl Across {
 }
 
 impl VaultView {
-    pub(super) fn load_across(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_across(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let restore = self.across.as_ref().and_then(Across::selection_to_restore);
         self.select(None, cx);
         let accounts = self.accounts.clone();
-        let load = backend::request(
+        let load = backend::request_in(
+            window,
             cx,
             move |backend| Ok(search_index::load(backend, &accounts)),
-            |this, result, cx| {
+            |this, result, window, cx| {
                 let query = this.query(cx);
                 if let Some(across) = &mut this.across {
-                    if let Ok(index) = &result {
-                        across.action.validate(index);
-                    }
+                    let closed_prompt = result
+                        .as_ref()
+                        .is_ok_and(|index| across.action.validate(index));
                     across.index = result.ok();
                     across.filter(&query);
+                    if closed_prompt {
+                        this.find(&super::Find, window, cx);
+                    }
                     cx.notify();
                 }
             },
         );
-        let action = self
+        let (action, closed_prompt) = self
             .across
             .as_mut()
             .map(|across| across.action.on_refresh(&self.accounts))
             .unwrap_or_default();
         self.across = Some(Across::loading(restore, load, action));
+        if closed_prompt {
+            self.find(&super::Find, window, cx);
+        }
         cx.notify();
     }
 

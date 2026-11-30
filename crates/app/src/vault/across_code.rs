@@ -14,8 +14,8 @@ use super::{
     CopyCode, VaultView,
     search_index::{SearchIndex, SearchRow},
 };
-use crate::accounts::Accounts;
-use crate::reprompt::{Reprompt, Unlocked};
+use crate::accounts::{Accounts, same_unlocked_profile, with_unlocked_profile};
+use crate::reprompt::{Reprompt, Unavailable, Unlocked};
 use crate::{alerts, backend, clipboard, recent};
 
 #[derive(Default)]
@@ -37,7 +37,7 @@ pub(super) enum CodeStage<P> {
 pub(super) struct Prompt {
     label: String,
     view: Entity<Reprompt>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl<P> CodeAction<P> {
@@ -53,47 +53,43 @@ impl<P> CodeAction<P> {
 
     /// Keep a read or a password prompt through unrelated account changes. A
     /// lock, sign-out or profile replacement drops the task and its callback.
-    pub(super) fn on_refresh(&mut self, accounts: &[Account]) -> Self {
+    pub(super) fn on_refresh(&mut self, accounts: &[Account]) -> (Self, bool) {
         let action = std::mem::take(self);
         if matches!(&action, Self::Active { owner, .. } if same_unlocked_owner(owner, accounts)) {
-            action
+            (action, false)
         } else {
-            Self::Idle
+            let closed_prompt = action.prompt().is_some();
+            (Self::Idle, closed_prompt)
         }
     }
 
     /// A failed summary request says nothing about whether the item exists.
     /// Only a successful refresh of its own vault can invalidate the target.
-    pub(super) fn validate(&mut self, index: &SearchIndex) {
+    pub(super) fn validate(&mut self, index: &SearchIndex) -> bool {
         if let Self::Active { owner, item, .. } = self
             && !index.failed.contains(&owner.id)
             && !index.rows.iter().any(|row| {
                 row.account == owner.id && row.item.summary.id == *item && row.item.summary.has_code
             })
         {
+            let closed_prompt = self.prompt().is_some();
             *self = Self::Idle;
+            return closed_prompt;
         }
+        false
     }
-}
-
-fn same_owner(owner: &Account, current: &Account) -> bool {
-    current.id == owner.id
-        && current.state == LockState::Unlocked
-        && current.email == owner.email
-        && current.server == owner.server
 }
 
 fn same_unlocked_owner(owner: &Account, accounts: &[Account]) -> bool {
-    accounts.iter().any(|current| same_owner(owner, current))
+    accounts
+        .iter()
+        .any(|current| same_unlocked_profile(owner, current))
 }
 
 fn read_code(backend: &dyn Backend, owner: &Account, item: &ItemId) -> Result<VerificationCode> {
-    let code = backend.verification_code(&owner.id, item)?;
-    // A lock, sign-out or profile replacement may have occurred during the read.
-    if !same_owner(owner, &backend.account(&owner.id)?) {
-        return Err(Error::Locked);
-    }
-    Ok(code)
+    with_unlocked_profile(backend, owner, |profile| {
+        backend.verification_code(profile, item)
+    })
 }
 
 /// A slow backend reply can cross the boundary between two TOTP periods.
@@ -116,7 +112,7 @@ pub(super) fn copy_button(
             row.item.summary.name
         ))
         .on_click(cx.listener(move |view, _, window, cx| {
-            view.copy_across_code(target.clone(), false, window, cx);
+            view.copy_across_code(target.clone(), window, cx);
         }))
 }
 
@@ -150,17 +146,11 @@ impl VaultView {
             .filter(|row| row.item.summary.has_code)
             .cloned()
         {
-            self.copy_across_code(row, false, window, cx);
+            self.copy_across_code(row, window, cx);
         }
     }
 
-    fn copy_across_code(
-        &mut self,
-        row: SearchRow,
-        retried: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn copy_across_code(&mut self, row: SearchRow, window: &mut Window, cx: &mut Context<Self>) {
         if self.locking {
             return;
         }
@@ -172,6 +162,20 @@ impl VaultView {
         else {
             return;
         };
+        self.fetch_across_code(row, owner, false, window, cx);
+    }
+
+    fn fetch_across_code(
+        &mut self,
+        row: SearchRow,
+        owner: Account,
+        retried: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.locking || !same_unlocked_owner(&owner, Accounts::global(cx).read(cx).list()) {
+            return;
+        }
         let Some(across) = &mut self.across else {
             return;
         };
@@ -196,7 +200,7 @@ impl VaultView {
                         if retried {
                             alerts::toast("The verification code expired. Try again.", window, cx);
                         } else {
-                            this.copy_across_code(row, true, window, cx);
+                            this.fetch_across_code(row, expected_owner, true, window, cx);
                         }
                     }
                     Ok(Some(code)) if !code.is_empty() => {
@@ -207,7 +211,9 @@ impl VaultView {
                     Ok(Some(_)) => {
                         alerts::toast("This login has no verification code.", window, cx)
                     }
-                    Err(Error::RepromptRequired) => this.ask_for_code(row, window, cx),
+                    Err(Error::RepromptRequired) => {
+                        this.ask_for_code(row, expected_owner, window, cx)
+                    }
                     Err(error) => alerts::toast(backend::describe(&error), window, cx),
                 }
             },
@@ -220,23 +226,35 @@ impl VaultView {
         cx.notify();
     }
 
-    fn ask_for_code(&mut self, row: SearchRow, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(account) = self.accounts.iter().find(|a| a.id == row.account) else {
-            return;
-        };
+    fn ask_for_code(
+        &mut self,
+        row: SearchRow,
+        account: Account,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let label = format!(
             "{} · {}",
             row.item.summary.name,
-            super::across::account_label(account, &self.accounts)
+            super::across::account_label(&account, &self.accounts)
         );
-        let prompt = cx
-            .new(|cx| Reprompt::new(row.account.clone(), row.item.summary.id.clone(), window, cx));
+        let prompt = cx.new(|cx| {
+            Reprompt::for_profile(account.clone(), row.item.summary.id.clone(), window, cx)
+        });
         let item = row.item.summary.id.clone();
+        let expected_owner = account.clone();
         let subscription =
             cx.subscribe_in(&prompt, window, move |this, _, _: &Unlocked, window, cx| {
                 this.cancel_across_code();
                 this.find(&super::Find, window, cx);
-                this.copy_across_code(row.clone(), false, window, cx);
+                this.fetch_across_code(row.clone(), expected_owner.clone(), false, window, cx);
+            });
+        let unavailable =
+            cx.subscribe_in(&prompt, window, |this, _, _: &Unavailable, window, cx| {
+                this.cancel_across_code();
+                this.find(&super::Find, window, cx);
+                crate::accounts::refresh(cx);
+                cx.notify();
             });
         prompt.update(cx, |view, cx| view.focus(window, cx));
         if let Some(across) = &mut self.across {
@@ -246,7 +264,7 @@ impl VaultView {
                 stage: CodeStage::Asking(Prompt {
                     label,
                     view: prompt,
-                    _subscription: subscription,
+                    _subscriptions: [subscription, unavailable],
                 }),
             };
         }
@@ -337,9 +355,11 @@ mod tests {
                 _task: Task::ready(()),
             },
         };
-        let mut first = initial.on_refresh(&accounts);
+        let (mut first, focus) = initial.on_refresh(&accounts);
+        assert!(!focus);
         assert!(matches!(initial, CodeAction::Idle));
-        let mut next = first.on_refresh(&accounts);
+        let (mut next, focus) = first.on_refresh(&accounts);
+        assert!(!focus);
         next.validate(&SearchIndex {
             rows: vec![],
             failed: vec![owner.id.clone()],
@@ -381,7 +401,8 @@ mod tests {
             item: row.item.summary.id.clone(),
             stage: CodeStage::Asking(vec!["input state"]),
         };
-        let mut refreshed = action.on_refresh(&accounts);
+        let (mut refreshed, focus) = action.on_refresh(&accounts);
+        assert!(!focus);
         refreshed.validate(&SearchIndex {
             rows: vec![],
             failed: vec![owner.id.clone()],
@@ -394,8 +415,41 @@ mod tests {
             .find(|a| a.id == owner.id)
             .unwrap()
             .state = LockState::Locked;
-        assert!(matches!(refreshed.on_refresh(&accounts), CodeAction::Idle));
+        assert!(matches!(
+            refreshed.on_refresh(&accounts),
+            (CodeAction::Idle, true)
+        ));
         assert!(matches!(refreshed, CodeAction::Idle));
+    }
+
+    #[test]
+    fn auto_closing_a_missing_items_prompt_returns_focus_once() {
+        let backend = FakeBackend::new();
+        let owner = backend.accounts().unwrap().remove(0);
+        let mut action = CodeAction::Active {
+            owner: owner.clone(),
+            item: ItemId("removed".into()),
+            stage: CodeStage::Asking("typed input"),
+        };
+        assert!(!action.validate(&SearchIndex {
+            rows: vec![],
+            failed: vec![owner.id]
+        }));
+        assert!(action.validate(&SearchIndex::default()));
+        assert!(!action.validate(&SearchIndex::default()));
+    }
+
+    #[test]
+    fn profile_change_during_code_lookup_supersedes_a_reprompt_reply() {
+        let backend = FakeBackend::new();
+        let id = backend.accounts().unwrap().remove(0).id;
+        backend.unlock_now(&id);
+        let owner = backend.account(&id).unwrap();
+        let reply: Result<()> = with_unlocked_profile(&backend, &owner, |profile| {
+            backend.sign_out_now(profile);
+            Err(Error::RepromptRequired)
+        });
+        assert_eq!(reply, Err(Error::Locked));
     }
 
     #[test]

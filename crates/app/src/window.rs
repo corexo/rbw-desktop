@@ -419,7 +419,9 @@ impl MainWindow {
                 });
             }
             Screen::Vault(vault) => {
-                vault.update(cx, |vault, cx| vault.set_account(account, accounts, cx));
+                vault.update(cx, |vault, cx| {
+                    vault.set_account(account, accounts, window, cx)
+                });
             }
             Screen::SignIn(sign_in) => {
                 sign_in.update(cx, |sign_in, cx| sign_in.set_accounts(accounts, cx));

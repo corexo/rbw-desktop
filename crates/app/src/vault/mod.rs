@@ -603,6 +603,7 @@ impl VaultView {
         &mut self,
         account: Account,
         accounts: Vec<Account>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if account == self.account && accounts == self.accounts {
@@ -613,7 +614,7 @@ impl VaultView {
         self.account = account;
         self.accounts = accounts;
         if self.across.is_some() {
-            self.load_across(cx);
+            self.load_across(window, cx);
         }
         if synced {
             self.reload(cx);
