@@ -497,7 +497,12 @@ impl MainWindow {
                     .iter()
                     .any(|current| accounts::same_unlocked_profile(&owner, current))
                 {
-                    self.open_item(owner.id, item, window, cx);
+                    self.open_item(owner.id.clone(), item.clone(), window, cx);
+                    if let Screen::Vault(vault) = &self.screen
+                        && vault.read(cx).account() == &owner.id
+                    {
+                        vault.update(cx, |vault, _| vault.confirm_code(item));
+                    }
                     alerts::toast(
                         "Confirm this item in its vault, then copy its verification code.",
                         window,
@@ -902,6 +907,20 @@ mod tests {
                 (prompt, 3)
             )
         });
+
+        // An ordinary keyboard selection of the same protected item keeps Find available.
+        cx.update(|window, cx| owner_vault.update(cx, |vault, cx| vault.focus_list(window, cx)));
+        cx.simulate_keystrokes("down up");
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let (new_prompt, size) = owner_vault.read(cx).assert_search_empty_and_read_prompt(cx);
+            assert_ne!(new_prompt, prompt);
+            assert_eq!(size, 0);
+        });
+        cx.simulate_keystrokes(crate::secondary!("f"));
+        cx.simulate_keystrokes("x y");
+        cx.update(|_, cx| assert!(owner_vault.read(cx).search_has("xy", cx)));
     }
 
     #[test]

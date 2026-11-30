@@ -659,6 +659,11 @@ impl ItemDetail {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if matches!(self.loaded(), None | Some(Load::Loading)) {
+            // Wait for this explicitly requested confirmation before accepting text.
+            self.focus_reprompt = true;
+            return true;
+        }
         if !needs_password(self.loaded()) {
             return false;
         }
@@ -688,7 +693,10 @@ impl ItemDetail {
                         this.reload(cx);
                         // The field that had the keyboard goes with the prompt.
                         this.vault
-                            .update(cx, |vault, cx| vault.focus_list(window, cx))
+                            .update(cx, |vault, cx| {
+                                vault.code_confirmation = None;
+                                vault.focus_list(window, cx);
+                            })
                             .ok();
                     },
                 ));
