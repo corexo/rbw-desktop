@@ -635,15 +635,14 @@ impl VaultView {
         self.last_sync = account.last_sync;
         self.account = account;
         self.accounts = accounts;
-        if self.across.is_some() {
-            self.load_across(cx);
-        }
         if synced {
             self.reload(cx);
             self.detail.update(cx, |detail, cx| {
                 detail.forget_shapes();
                 detail.reload(cx);
             });
+        } else if self.across.is_some() {
+            self.load_across(cx);
         }
         cx.notify();
     }
@@ -658,6 +657,9 @@ impl VaultView {
     /// What a search looks through, what the vault holds and the icons to
     /// read ahead are worked out with them, off the main thread.
     fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.across.is_some() {
+            self.load_across(cx);
+        }
         let account = self.account_id();
         let first_load = matches!(self.items, Load::Loading);
         let (filter, only, query) = (self.filter.clone(), self.only, self.query(cx));
