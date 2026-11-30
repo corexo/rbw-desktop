@@ -491,14 +491,7 @@ impl MainWindow {
 
     fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         match request {
-            Request::Show(id) => {
-                if let Screen::Vault(view) = &self.screen
-                    && view.read(cx).account() == &id
-                {
-                    view.update(cx, |vault, cx| vault.leave_across(cx));
-                }
-                self.show_account(id, window, cx);
-            }
+            Request::Show(id) => self.show_account(id, window, cx),
             Request::OpenItem(account, item) => self.open_item(account, item, window, cx),
             Request::AddAccount => self.add_account(window, cx),
             Request::CancelAdd => self.show_current(window, cx),
@@ -521,6 +514,11 @@ impl MainWindow {
 
     /// Shows this account, in whatever state it is.
     pub fn show_account(&mut self, id: AccountId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Vault(view) = &self.screen
+            && view.read(cx).account() == &id
+        {
+            view.update(cx, |vault, cx| vault.leave_across(cx));
+        }
         self.choose(Some(id), cx);
         if !matches!(self.screen, Screen::Unavailable(_)) {
             self.show_current(window, cx);

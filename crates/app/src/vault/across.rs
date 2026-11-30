@@ -74,6 +74,8 @@ impl Across {
 impl VaultView {
     pub(super) fn load_across(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let restore = self.across.as_ref().and_then(Across::selection_to_restore);
+        // A pending local item action must not open an editor or reprompt here.
+        self.menu_task = Task::ready(());
         self.select(None, cx);
         let accounts = self.accounts.clone();
         let load = backend::request_in(
