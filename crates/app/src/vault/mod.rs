@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use gpui::base::input::{InputEvent, InputState};
+use gpui::prelude::FluentBuilder as _;
+
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, DragMoveEvent, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
@@ -632,6 +634,15 @@ impl VaultView {
         &self.account.id
     }
 
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn in_account_search(&self) -> bool {
+        self.across.is_some()
+    }
+
+    pub(crate) fn owns_profile(&self, account: &Account) -> bool {
+        crate::accounts::same_unlocked_profile(&self.account, account)
+    }
+
     fn account_id(&self) -> AccountId {
         self.account.id.clone()
     }
@@ -988,13 +999,6 @@ impl VaultView {
     }
 
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        if self.across.is_none()
-            && self
-                .detail
-                .update(cx, |detail, cx| detail.focus_password_for_find(window, cx))
-        {
-            return;
-        }
         self.search
             .update(cx, |search, cx| search.focus(window, cx));
     }
@@ -1433,7 +1437,11 @@ impl Render for VaultView {
         if self.across.is_some() {
             return div()
                 .key_context(CONTEXT)
-                .on_action(cx.listener(Self::copy_selected_across_code))
+                .when(
+                    self.selected_across_row()
+                        .is_some_and(|row| row.item.summary.has_code),
+                    |this| this.on_action(cx.listener(Self::copy_selected_across_code)),
+                )
                 .on_action(cx.listener(Self::find))
                 .on_action(cx.listener(Self::clear_search))
                 .on_action(cx.listener(Self::sync))

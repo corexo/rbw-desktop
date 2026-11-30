@@ -502,7 +502,7 @@ pub fn choose(
         Confirmation {
             title: format!("Preview Autofill in {target}?").into(),
             message: format!(
-                "Check the destination for {} from {}. This preview uses only the entry label.",
+                "Check the destination for {} from {}. This preview does not read the password.",
                 selection.name, selection.owner,
             )
             .into(),
@@ -753,6 +753,64 @@ mod tests {
             Err(Abort::Locked)
         );
         assert_eq!((reads.get(), writes.get()), (6, 1));
+    }
+
+    #[test]
+    fn the_preview_validates_the_prepared_target_without_delivering() {
+        let backend = FakeBackend::new();
+        let selection = Selection {
+            account: backend.accounts().unwrap()[0].clone(),
+            item: ItemId("preview".into()),
+            name: "Synthetic Login".into(),
+            owner: "Test Account".into(),
+        };
+        let status = Cell::new(Ok(()));
+        let writes = Cell::new(0);
+        let now = Instant::now();
+        let mut pending = Pending::authorize(
+            Ok(TestDestination {
+                status: &status,
+                writes: &writes,
+            }),
+            now,
+        )
+        .unwrap();
+        assert!(pending.select(pending.expires, selection.clone(), now));
+        assert!(pending.confirm(pending.expires, &selection, now));
+        assert_eq!(pending.verify(now), Ok(()));
+        status.set(Err(TargetError::Changed));
+        assert_eq!(
+            pending.verify(now),
+            Err(Abort::Target(TargetError::Changed))
+        );
+        assert_eq!(writes.get(), 0);
+    }
+
+    #[test]
+    fn a_bound_destination_rejects_retargeting_after_the_client_check() {
+        let target = Cell::new("prepared.example");
+        let writes = Cell::new(0);
+        let exact_destination = || {
+            (target.get() == "prepared.example")
+                .then_some(())
+                .ok_or(TargetError::Changed)
+        };
+        let permit = WritePermit::default();
+        let expires = Instant::now() + LIFETIME;
+
+        assert_eq!(
+            checked_write(expires, &permit, Instant::now, exact_destination, || {
+                // A hypothetical provider accepts the expected target as part
+                // of delivery. A client-side recheck alone is insufficient.
+                target.set("other.example");
+                let _grant = permit.claim(expires, Instant::now)?;
+                exact_destination()?;
+                writes.set(writes.get() + 1);
+                Ok(())
+            }),
+            Err(TargetError::Changed)
+        );
+        assert_eq!(writes.get(), 0);
     }
 
     #[test]

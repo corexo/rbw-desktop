@@ -258,31 +258,6 @@ impl Field {
     }
 }
 
-/// Shared by rendering and Find so keyboard input follows the visible field.
-fn needs_password(loaded: Option<&Load<Item>>) -> bool {
-    matches!(loaded, Some(Load::Failed(Error::RepromptRequired)))
-}
-
-#[cfg(all(test, feature = "headless-tests"))]
-impl VaultView {
-    pub(crate) fn assert_search_empty_and_read_prompt(
-        &self,
-        cx: &gpui::App,
-    ) -> (gpui::EntityId, usize) {
-        assert!(
-            self.search.read(cx).value().is_empty(),
-            "typing reached the unmasked search"
-        );
-        let prompt = self
-            .detail
-            .read(cx)
-            .reprompt
-            .as_ref()
-            .expect("expected the protected item's prompt");
-        (prompt.entity_id(), prompt.read(cx).input_len(cx))
-    }
-}
-
 impl ItemDetail {
     pub fn new(account: AccountId, vault: WeakEntity<VaultView>, cx: &mut Context<Self>) -> Self {
         Self {
@@ -650,20 +625,6 @@ impl ItemDetail {
         }
         self.touched(cx);
         cx.notify();
-    }
-
-    /// Find keeps input masked while the selected item asks for its password.
-    /// Create the prompt immediately if its backend response preceded rendering.
-    pub(super) fn focus_password_for_find(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !needs_password(self.loaded()) {
-            return false;
-        }
-        self.focus_reprompt = true;
-        self.reprompt(window, cx).is_some()
     }
 
     /// The prompt for the master password, for the selected item, made when
@@ -1290,15 +1251,11 @@ impl ItemDetail {
     ) -> AnyElement {
         let dim = cx.theme().colors.text_secondary;
         let icon = icons::icon(&self.account, summary, cx);
-        if needs_password(self.loaded())
-            && let Some(prompt) = self.reprompt(window, cx)
-        {
-            return self.render_reprompt(summary, prompt, icon, cx);
-        }
         // Its cards, or why there are none.
         let fields = match self.loaded() {
             Some(Load::Ready(item)) => Ok(cards(item)),
-            Some(Load::Failed(error)) => Err(backend::describe(error)),
+            Some(Load::Failed(Error::RepromptRequired)) => Err(None),
+            Some(Load::Failed(error)) => Err(Some(backend::describe(error))),
             Some(Load::Loading) | None => Ok(match self.shape() {
                 Some(shape) => cards(&shape.item)
                     .into_iter()
@@ -1319,7 +1276,11 @@ impl ItemDetail {
         };
         let content: Vec<AnyElement> = match fields {
             Ok(cards) => self.render_cards(cards, known, cx),
-            Err(problem) => vec![
+            Err(None) => match self.reprompt(window, cx) {
+                Some(reprompt) => return self.render_reprompt(summary, reprompt, icon, cx),
+                None => vec![],
+            },
+            Err(Some(problem)) => vec![
                 div()
                     .pt(px(24.))
                     .text_center()
@@ -1438,34 +1399,6 @@ mod tests {
     use rbw_desktop_core::{Identity, ItemData, Login};
 
     use super::*;
-
-    #[test]
-    fn protected_vault_detail_keeps_find_on_the_password_until_confirmation() {
-        use rbw_desktop_core::{Backend, FakeBackend};
-        let fake = FakeBackend::new();
-        for account in fake.accounts().unwrap() {
-            fake.unlock_now(&account.id);
-        }
-        let (owner, item) = fake
-            .accounts()
-            .unwrap()
-            .into_iter()
-            .find_map(|owner| {
-                fake.items(&owner.id)
-                    .unwrap()
-                    .into_iter()
-                    .find(|item| item.reprompt && item.has_code)
-                    .map(|item| (owner, item.id))
-            })
-            .unwrap();
-        let reply = Load::from(fake.item(&owner.id, &item));
-        assert!(needs_password(Some(&reply)));
-        fake.unlock_item(&owner.id, &item, &FakeBackend::PASSWORD.into())
-            .unwrap();
-        let reply = Load::from(fake.item(&owner.id, &item));
-        assert!(!needs_password(Some(&reply)));
-        assert!(!needs_password(None));
-    }
 
     fn item(content: ItemContent) -> Item {
         Item {

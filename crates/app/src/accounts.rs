@@ -183,6 +183,7 @@ impl Accounts {
         let closed = closed(self.list(), &accounts);
         for account in &closed {
             clipboard::account_closed(account, cx);
+            crate::vault_cache::clear_account(account, cx);
         }
         let none_unlocked = !accounts
             .iter()
@@ -203,9 +204,7 @@ fn closed(before: &[Account], now: &[Account]) -> Vec<AccountId> {
         .iter()
         .filter(|before| {
             before.state == LockState::Unlocked
-                && !now
-                    .iter()
-                    .any(|now| now.id == before.id && now.state == LockState::Unlocked)
+                && !now.iter().any(|now| same_unlocked_profile(before, now))
         })
         .map(|account| account.id.clone())
         .collect()
@@ -305,8 +304,6 @@ pub enum Request {
     /// Show this account, in whatever state it is.
     Show(AccountId),
     OpenItem(AccountId, ItemId),
-    /// A protected code must be confirmed from its owning vault.
-    ConfirmCode(Account, ItemId),
     AddAccount,
     /// Ask, then sign out of this account and remove it from this computer.
     SignOut(AccountId),

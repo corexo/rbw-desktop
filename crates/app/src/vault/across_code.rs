@@ -9,7 +9,7 @@ use super::{
     CopyCode, VaultView,
     search_index::{SearchIndex, SearchRow},
 };
-use crate::accounts::{Accounts, Request, read_from_unlocked_profile, same_unlocked_profile};
+use crate::accounts::{Accounts, read_from_unlocked_profile, same_unlocked_profile};
 use crate::{alerts, backend, clipboard, recent};
 
 #[derive(Default)]
@@ -56,13 +56,6 @@ fn read_code(backend: &dyn Backend, owner: &Account, item: &ItemId) -> Result<Ve
     read_from_unlocked_profile(backend, owner, |profile| {
         backend.verification_code(profile, item)
     })
-}
-
-/// The CLI cannot bind an item-password submission to a previously observed
-/// profile in a single request. Protected items use the owning vault's flow.
-fn confirm_in_vault(owner: Account, row: &SearchRow, accounts: &[Account]) -> Option<Request> {
-    (row.account == owner.id && same_unlocked_owner(&owner, accounts))
-        .then(|| Request::ConfirmCode(owner, row.item.summary.id.clone()))
 }
 
 /// A slow backend reply can cross the boundary between two TOTP periods.
@@ -171,13 +164,13 @@ impl VaultView {
                         alerts::toast("This login has no verification code.", window, cx)
                     }
                     Err(Error::RepromptRequired) => {
-                        if let Some(request) = confirm_in_vault(
-                            expected_owner,
-                            &row,
-                            Accounts::global(cx).read(cx).list(),
-                        ) {
-                            cx.emit(request);
-                        }
+                        // The CLI cannot bind a password submission to a previously
+                        // observed profile. Keep the aggregate copy action read-only.
+                        alerts::toast(
+                            "Confirmation required. Open this entry in its vault to copy the code.",
+                            window,
+                            cx,
+                        );
                     }
                     Err(error @ (Error::Locked | Error::NotSignedIn | Error::AccountNotFound)) => {
                         crate::accounts::refresh(cx);
@@ -391,18 +384,6 @@ mod tests {
             ),
             Err(Error::RepromptRequired)
         ));
-        let owner = backend.account(&target.account).unwrap();
-        let mut current = backend.accounts().unwrap();
-        assert_eq!(
-            confirm_in_vault(owner.clone(), target, &current),
-            Some(Request::ConfirmCode(
-                owner.clone(),
-                target.item.summary.id.clone()
-            ))
-        );
-        current.iter_mut().find(|a| a.id == owner.id).unwrap().email =
-            Some("different@example.invalid".into());
-        assert_eq!(confirm_in_vault(owner, target, &current), None);
         backend
             .unlock_item(
                 &target.account,
