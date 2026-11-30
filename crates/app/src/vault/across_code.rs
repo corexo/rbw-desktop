@@ -65,6 +65,10 @@ pub(super) fn copy_button(
 }
 
 impl VaultView {
+    pub(super) fn code_prompt(&self) -> Option<&Entity<Reprompt>> {
+        Some(&self.across.as_ref()?.action.asking.as_ref()?.view)
+    }
+
     /// Replacing the action drops both the in-flight delivery and any unlock prompt.
     pub(crate) fn cancel_across_code(&mut self) {
         if let Some(across) = &mut self.across {
@@ -160,6 +164,7 @@ impl VaultView {
             .new(|cx| Reprompt::new(row.account.clone(), row.item.summary.id.clone(), window, cx));
         let subscription =
             cx.subscribe_in(&prompt, window, move |this, _, _: &Unlocked, window, cx| {
+                this.cancel_across_code();
                 this.find(&super::Find, window, cx);
                 this.copy_across_code(row.clone(), false, window, cx);
             });

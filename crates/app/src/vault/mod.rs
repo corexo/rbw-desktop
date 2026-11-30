@@ -915,6 +915,10 @@ impl VaultView {
     }
 
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.code_prompt() {
+            window.focus(&prompt.focus_handle(cx), cx);
+            return;
+        }
         self.search
             .update(cx, |search, cx| search.focus(window, cx));
     }
@@ -1317,7 +1321,9 @@ impl AccountMenu for VaultView {
 
 impl Focusable for VaultView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.across.is_some() {
+        if let Some(prompt) = self.code_prompt() {
+            prompt.focus_handle(cx)
+        } else if self.across.is_some() {
             self.search.focus_handle(cx)
         } else {
             self.list_focus.clone()

@@ -5,8 +5,8 @@
 
 use gpui::base::input::{InputEvent, InputState};
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    Styled as _, Task, Window, div, px,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    ParentElement as _, Render, Styled as _, Task, Window, div, px,
 };
 use rbw_desktop_core::{AccountId, Error, ItemId, Secret};
 use rbw_desktop_ui::{ButtonStyle, IconName, button, field_error, motion, text_field};
@@ -120,6 +120,12 @@ impl Reprompt {
                 cx.notify();
             },
         );
+    }
+}
+
+impl Focusable for Reprompt {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.password.focus_handle(cx)
     }
 }
 
