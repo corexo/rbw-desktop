@@ -70,11 +70,6 @@ impl Reprompt {
         &self.item
     }
 
-    #[cfg(all(test, feature = "headless-tests"))]
-    pub(crate) fn input_len(&self, cx: &App) -> usize {
-        self.password.read(cx).value().len()
-    }
-
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.password
             .update(cx, |password, cx| password.focus(window, cx));

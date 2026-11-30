@@ -407,7 +407,7 @@ impl MainWindow {
             return;
         };
         self.choose(Some(account.id.clone()), cx);
-        if !self.screen.suits(account.state) || !self.shows_account(&account.id, cx) {
+        if !self.screen.suits(account.state) || !self.shows_account(&account, cx) {
             let screen = self.screen_for(account, accounts, window, cx);
             self.show(screen, window, cx);
             return;
@@ -428,11 +428,12 @@ impl MainWindow {
         }
     }
 
-    fn shows_account(&self, id: &AccountId, cx: &App) -> bool {
+    fn shows_account(&self, account: &Account, cx: &App) -> bool {
+        let id = &account.id;
         match &self.screen {
             Screen::SignIn(view) => view.read(cx).account() == Some(id),
             Screen::Lock(view) => view.read(cx).account() == id,
-            Screen::Vault(view) => view.read(cx).account() == id,
+            Screen::Vault(view) => view.read(cx).owns_profile(account),
             Screen::Loading | Screen::Unavailable(_) | Screen::Adding(_) => false,
         }
     }
@@ -491,28 +492,6 @@ impl MainWindow {
         match request {
             Request::Show(id) => self.show_account(id, window, cx),
             Request::OpenItem(account, item) => self.open_item(account, item, window, cx),
-            Request::ConfirmCode(owner, item) => {
-                if self
-                    .account_list(cx)
-                    .iter()
-                    .any(|current| accounts::same_unlocked_profile(&owner, current))
-                {
-                    self.open_item(owner.id.clone(), item.clone(), window, cx);
-                    if let Screen::Vault(vault) = &self.screen
-                        && vault.read(cx).account() == &owner.id
-                    {
-                        vault.update(cx, |vault, _| vault.confirm_code(item));
-                    }
-                    alerts::toast(
-                        "Confirm this item in its vault, then copy its verification code.",
-                        window,
-                        cx,
-                    );
-                } else {
-                    accounts::refresh(cx);
-                    alerts::toast("The account changed. Search again.", window, cx);
-                }
-            }
             Request::AddAccount => self.add_account(window, cx),
             Request::CancelAdd => self.show_current(window, cx),
             Request::Locked(id) => self.locked_here = Some(id),
@@ -591,8 +570,9 @@ impl MainWindow {
         if let Screen::Vault(view) = &old {
             view.update(cx, |vault, _| vault.cancel_across_code());
         }
+        let replaced_profile = matches!((&old, &self.screen), (Screen::Vault(old), Screen::Vault(new)) if old.read(cx).account() == new.read(cx).account());
         self.leaving = match old {
-            Screen::Vault(_) if closes_vault => None,
+            Screen::Vault(_) if closes_vault || replaced_profile => None,
             old => old.view(),
         };
         self.generation += 1;
@@ -844,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_cross_account_code_keeps_typed_input_in_its_prompt_during_refresh_and_find() {
+    fn protected_cross_account_copy_stays_in_search_until_the_user_opens_the_entry() {
         let fake = std::sync::Arc::new(FakeBackend::new());
         for account in fake.accounts().unwrap() {
             fake.unlock_now(&account.id);
@@ -885,42 +865,25 @@ mod tests {
         });
         cx.dispatch_action(crate::vault::CopyCode);
         cx.run_until_parked();
-        let owner_vault = cx.update(|_, cx| {
-            let Screen::Vault(vault) = &main.read(cx).screen else {
-                panic!("expected protected vault")
+        cx.update(|_, cx| {
+            let Screen::Vault(view) = &main.read(cx).screen else {
+                panic!("expected starting vault")
             };
-            assert_eq!(vault.read(cx).account(), &owner.id);
-            vault.clone()
+            assert_eq!(view.entity_id(), start.entity_id());
+            assert_eq!(view.read(cx).account(), &other.id);
+            assert!(view.read(cx).in_account_search());
+            assert_eq!(crate::clipboard::copy_count(cx), 0);
         });
-        cx.simulate_keystrokes("a b");
-        let (prompt, size) =
-            cx.update(|_, cx| owner_vault.read(cx).assert_search_empty_and_read_prompt(cx));
-        assert_eq!(size, 2);
-        fake.lock(&other.id).unwrap();
-        cx.update(|_, cx| accounts::refresh(cx));
-        cx.run_until_parked();
-        cx.simulate_keystrokes(crate::secondary!("f"));
-        cx.simulate_keystrokes("c");
-        cx.update(|_, cx| {
-            assert_eq!(
-                owner_vault.read(cx).assert_search_empty_and_read_prompt(cx),
-                (prompt, 3)
-            )
-        });
-
-        // An ordinary keyboard selection of the same protected item keeps Find available.
-        cx.update(|window, cx| owner_vault.update(cx, |vault, cx| vault.focus_list(window, cx)));
-        cx.simulate_keystrokes("down up");
-        cx.executor().advance_clock(Duration::from_millis(150));
+        // Only a separate, deliberate Open action takes the user to the owning vault.
+        cx.update(|_, cx| start.update(cx, |vault, cx| vault.open_selected_across(cx)));
         cx.run_until_parked();
         cx.update(|_, cx| {
-            let (new_prompt, size) = owner_vault.read(cx).assert_search_empty_and_read_prompt(cx);
-            assert_ne!(new_prompt, prompt);
-            assert_eq!(size, 0);
+            let Screen::Vault(view) = &main.read(cx).screen else {
+                panic!("expected owning vault")
+            };
+            assert_eq!(view.read(cx).account(), &owner.id);
+            assert!(!view.read(cx).in_account_search());
         });
-        cx.simulate_keystrokes(crate::secondary!("f"));
-        cx.simulate_keystrokes("x y");
-        cx.update(|_, cx| assert!(owner_vault.read(cx).search_has("xy", cx)));
     }
 
     #[test]
@@ -969,7 +932,23 @@ mod tests {
 
     #[test]
     fn copying_a_duplicate_from_the_other_account_survives_down_and_clears_on_owner_lock() {
-        let fake = std::sync::Arc::new(FakeBackend::new());
+        check_copy_cleanup(false);
+    }
+
+    #[test]
+    fn reassigning_an_unlocked_profile_discards_its_clipboard_and_old_vault() {
+        check_copy_cleanup(true);
+    }
+
+    fn check_copy_cleanup(replace_profile: bool) {
+        use rbw_desktop_core::Server;
+        let fake = std::sync::Arc::new(FakeBackend::empty());
+        let _first = fake
+            .add_account(&Server::BitwardenCom, "first@example.invalid")
+            .unwrap();
+        let second = fake
+            .add_account(&Server::BitwardenCom, "second@example.invalid")
+            .unwrap();
         let accounts = fake.accounts().unwrap();
         for account in &accounts {
             fake.unlock_now(&account.id);
@@ -1042,7 +1021,27 @@ mod tests {
             assert!(held != first.expose());
             assert_eq!(crate::clipboard::copy_count(cx), 1);
         });
-        fake.lock(&accounts[1].id).unwrap();
+        assert_eq!(accounts[1].id, second);
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| main.show_account(second.clone(), window, cx))
+        });
+        cx.run_until_parked();
+        let old = cx.update(|_, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected owner vault")
+            };
+            vault.entity_id()
+        });
+        if replace_profile {
+            fake.remove_account(&second).unwrap();
+            let replacement = fake
+                .add_account(&Server::BitwardenEu, "second@example.invalid")
+                .unwrap();
+            assert_eq!(replacement, second);
+            fake.unlock_now(&replacement);
+        } else {
+            fake.lock(&second).unwrap();
+        }
         cx.update(|_, cx| accounts::refresh(cx));
         cx.run_until_parked();
         cx.update(|_, cx| {
@@ -1052,6 +1051,22 @@ mod tests {
                     .is_none()
             );
             assert!(!crate::clipboard::has_pending_secret(cx));
+            let main = main.read(cx);
+            assert!(main.leaving.is_none());
+            if replace_profile {
+                let Screen::Vault(current) = &main.screen else {
+                    panic!("expected replacement vault")
+                };
+                assert_ne!(current.entity_id(), old);
+                assert!(
+                    current
+                        .read(cx)
+                        .owns_profile(&fake.account(&second).unwrap())
+                );
+                assert!(current.read(cx).shown_item(cx).is_none());
+            } else {
+                assert!(matches!(main.screen, Screen::Lock(_)));
+            }
         });
     }
 }

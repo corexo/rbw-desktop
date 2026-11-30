@@ -434,8 +434,6 @@ pub struct VaultView {
     drew: std::ops::Range<usize>,
     selected: Option<ItemId>,
     pending_reveal: PendingReveal,
-    /// A protected code explicitly opened from All Accounts.
-    code_confirmation: Option<ItemId>,
     /// The selection's row among `visible`, kept with them.
     selected_index: Option<usize>,
     /// Where the selection's highlight is drawn, in rows, as it slides.
@@ -549,7 +547,6 @@ impl VaultView {
             drew: 0..0,
             selected: None,
             pending_reveal: PendingReveal::default(),
-            code_confirmation: None,
             selected_index: None,
             highlight_at: None,
             highlight_jumps: false,
@@ -624,6 +621,15 @@ impl VaultView {
 
     pub fn account(&self) -> &AccountId {
         &self.account.id
+    }
+
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn in_account_search(&self) -> bool {
+        self.across.is_some()
+    }
+
+    pub(crate) fn owns_profile(&self, account: &Account) -> bool {
+        crate::accounts::same_unlocked_profile(&self.account, account)
     }
 
     fn account_id(&self) -> AccountId {
@@ -908,9 +914,6 @@ impl VaultView {
     /// Selects an item; `by_pointer` when it was clicked, which counts as
     /// using it.
     fn select_by(&mut self, item: Option<ItemId>, by_pointer: bool, cx: &mut Context<Self>) {
-        if self.code_confirmation != item {
-            self.code_confirmation = None;
-        }
         self.pending_reveal.selection_changed(item.as_ref());
         if by_pointer && let Some(item) = &item {
             recent::used(&self.account.id, item, cx);
@@ -985,14 +988,6 @@ impl VaultView {
     }
 
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        if self.code_confirmation.is_some()
-            && self.across.is_none()
-            && self
-                .detail
-                .update(cx, |detail, cx| detail.focus_password_for_find(window, cx))
-        {
-            return;
-        }
         self.search
             .update(cx, |search, cx| search.focus(window, cx));
     }
@@ -1108,7 +1103,6 @@ impl VaultView {
     /// sidebar and the list's menu showed, and whether the items have
     /// arrived yet or not.
     pub(crate) fn reveal(&mut self, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
-        self.code_confirmation = None;
         self.across = None;
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
@@ -1126,17 +1120,6 @@ impl VaultView {
             self.list_scroll
                 .scroll_to_item(index, ScrollStrategy::Center);
         }
-    }
-
-    pub(crate) fn confirm_code(&mut self, item: ItemId) {
-        if self.selected.as_ref() == Some(&item) {
-            self.code_confirmation = Some(item);
-        }
-    }
-
-    #[cfg(all(test, feature = "headless-tests"))]
-    pub(crate) fn search_has(&self, query: &str, cx: &App) -> bool {
-        self.search.read(cx).value().as_ref() == query
     }
 
     /// Syncs the vault, once at a time: another Sync while one runs waits
