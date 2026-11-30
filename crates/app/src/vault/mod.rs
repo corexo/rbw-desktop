@@ -455,7 +455,10 @@ impl VaultView {
             &search,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change if this.across.is_some() => this.filter_across(cx),
+                InputEvent::Change if this.across.is_some() => {
+                    this.cancel_across_code();
+                    this.filter_across(cx);
+                }
                 InputEvent::Change => this.refilter(cx),
                 InputEvent::PressEnter { .. } if this.across.is_some() => {
                     this.open_selected_across(cx)

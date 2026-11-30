@@ -2,13 +2,16 @@
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use rbw_desktop_core::{Account, Backend, Error, LockState, Result, Secret, VerificationCode};
 use rbw_desktop_ui::{ButtonStyle, IconName, button};
 
-use super::{CopyCode, VaultView, search_index::SearchRow};
+use super::{
+    CopyCode, VaultView,
+    search_index::{SearchIndex, SearchRow},
+};
 use crate::accounts::Accounts;
 use crate::reprompt::{Reprompt, Unlocked};
 use crate::{alerts, backend, clipboard, recent};
@@ -20,9 +23,46 @@ pub(super) struct CodeAction {
 }
 
 struct Prompt {
+    owner: Account,
     label: String,
     view: Entity<Reprompt>,
     _subscription: Subscription,
+}
+
+impl CodeAction {
+    /// Carry only an active password prompt through an index refresh. An in-flight
+    /// code delivery is always canceled when the account snapshot changes.
+    pub(super) fn on_refresh(&mut self, accounts: &[Account]) -> Self {
+        Self {
+            _task: None,
+            asking: self
+                .asking
+                .take()
+                .filter(|prompt| same_unlocked_owner(&prompt.owner, accounts)),
+        }
+    }
+
+    pub(super) fn validate_prompt(&mut self, index: &SearchIndex, cx: &App) {
+        if let Some(prompt) = &self.asking {
+            let item = prompt.view.read(cx).item();
+            if !index.rows.iter().any(|row| {
+                row.account == prompt.owner.id
+                    && row.item.summary.id == *item
+                    && row.item.summary.has_code
+            }) {
+                self.asking = None;
+            }
+        }
+    }
+}
+
+fn same_unlocked_owner(owner: &Account, accounts: &[Account]) -> bool {
+    accounts.iter().any(|account| {
+        account.id == owner.id
+            && account.state == LockState::Unlocked
+            && account.email == owner.email
+            && account.server == owner.server
+    })
 }
 
 fn unlocked(row: &SearchRow, accounts: &[Account]) -> bool {
@@ -171,6 +211,7 @@ impl VaultView {
         prompt.update(cx, |view, cx| view.focus(window, cx));
         if let Some(across) = &mut self.across {
             across.action.asking = Some(Prompt {
+                owner: account.clone(),
                 label,
                 view: prompt,
                 _subscription: subscription,
@@ -223,6 +264,22 @@ mod tests {
     use super::*;
     use crate::vault::search_index;
     use rbw_desktop_core::{FakeBackend, ItemContent, Operation};
+
+    #[test]
+    fn refresh_keeps_prompt_only_for_the_same_unlocked_identity() {
+        let backend = FakeBackend::new();
+        let mut accounts = backend.accounts().unwrap();
+        accounts[0].state = LockState::Unlocked;
+        let owner = accounts[0].clone();
+        accounts[0].last_sync = Some(SystemTime::now());
+        assert!(same_unlocked_owner(&owner, &accounts));
+        accounts[0].state = LockState::Locked;
+        assert!(!same_unlocked_owner(&owner, &accounts));
+        accounts[0].state = LockState::Unlocked;
+        accounts[0].email = Some("different@example.invalid".into());
+        assert!(!same_unlocked_owner(&owner, &accounts));
+        assert!(!same_unlocked_owner(&owner, &accounts[1..]));
+    }
 
     #[test]
     fn only_the_current_periods_code_can_reach_the_clipboard() {

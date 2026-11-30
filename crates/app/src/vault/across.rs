@@ -29,13 +29,21 @@ impl VaultView {
             move |backend| Ok(search_index::load(backend, &accounts)),
             |this, result, cx| {
                 if let Some(across) = &mut this.across {
+                    if let Ok(index) = &result {
+                        across.action.validate_prompt(index, cx);
+                    }
                     across.index = result.ok();
                     this.filter_across(cx);
                 }
             },
         );
+        let action = self
+            .across
+            .as_mut()
+            .map(|across| across.action.on_refresh(&self.accounts))
+            .unwrap_or_default();
         self.across = Some(Across {
-            action: CodeAction::default(),
+            action,
             index: None,
             visible: Vec::new(),
             selected: 0,
@@ -46,7 +54,6 @@ impl VaultView {
     }
 
     pub(super) fn filter_across(&mut self, cx: &mut Context<Self>) {
-        self.cancel_across_code();
         let query = self.query(cx);
         if let Some(across) = &mut self.across
             && let Some(index) = &across.index
