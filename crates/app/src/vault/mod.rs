@@ -1,9 +1,11 @@
 //! The vault window: sidebar, item list and the selected item.
 
+mod across;
 mod context_menu;
 mod detail;
 mod editor;
 mod list;
+pub(crate) mod search_index;
 mod sidebar;
 mod totp;
 
@@ -340,6 +342,7 @@ pub struct VaultView {
     account: Account,
     /// Every account on this computer, for the account menu.
     accounts: Vec<Account>,
+    across: Option<across::Across>,
     account_menu_open: bool,
     account_menu_focus: FocusHandle,
     /// GNOME's primary menu, in the sidebar's header bar.
@@ -447,7 +450,11 @@ impl VaultView {
             &search,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change if this.across.is_some() => this.filter_across(cx),
                 InputEvent::Change => this.refilter(cx),
+                InputEvent::PressEnter { .. } if this.across.is_some() => {
+                    this.open_first_across(cx)
+                }
                 InputEvent::PressEnter { .. } => {
                     window.focus(&this.list_focus, cx);
                     this.select_index(0, cx);
@@ -462,6 +469,7 @@ impl VaultView {
             last_sync: account.last_sync,
             account,
             accounts,
+            across: None,
             account_menu_open: false,
             account_menu_focus: cx.focus_handle(),
             main_menu_open: false,
@@ -579,6 +587,9 @@ impl VaultView {
         self.last_sync = account.last_sync;
         self.account = account;
         self.accounts = accounts;
+        if self.across.is_some() {
+            self.load_across(cx);
+        }
         if synced {
             self.reload(cx);
             self.detail.update(cx, |detail, cx| {
@@ -791,7 +802,7 @@ impl VaultView {
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        if self.filter != filter {
+        if self.across.take().is_some() || self.filter != filter {
             self.filter = filter;
             self.refilter(cx);
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -1000,6 +1011,7 @@ impl VaultView {
     /// sidebar and the list's menu showed, and whether the items have
     /// arrived yet or not.
     pub(crate) fn reveal(&mut self, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        self.across = None;
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.filter = Filter::All;
@@ -1300,6 +1312,17 @@ impl Focusable for VaultView {
 impl Render for VaultView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.render_sidebar(window, cx);
+        if self.across.is_some() {
+            return div()
+                .key_context(CONTEXT)
+                .on_action(cx.listener(Self::find))
+                .on_action(cx.listener(Self::clear_search))
+                .on_action(cx.listener(Self::lock))
+                .size_full()
+                .flex()
+                .child(sidebar)
+                .child(self.render_across(window, cx));
+        }
         // Put back, the list's edge settles where it starts.
         let held = self.dragged_share.is_some();
         let share = motion::settle("list-share", self.list_share(cx), held, window, cx);

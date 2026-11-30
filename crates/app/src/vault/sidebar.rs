@@ -113,9 +113,14 @@ impl VaultView {
             .filter(|(kind, ..)| self.holds.kinds.contains(kind))
             .collect();
 
-        let track = selection_track("sidebar-selection", Some(&row_id(&self.filter)), window, cx);
+        let selection = if self.across.is_some() {
+            "all-accounts".into()
+        } else {
+            row_id(&self.filter)
+        };
+        let track = selection_track("sidebar-selection", Some(&selection), window, cx);
         let row = |icon, label: SharedString, filter: Filter, cx: &mut Context<Self>| {
-            let selected = self.filter == filter;
+            let selected = self.across.is_none() && self.filter == filter;
             nav_row(row_id(&filter), icon, label, selected)
                 .track(&track)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter.clone(), cx)))
@@ -156,6 +161,18 @@ impl VaultView {
         };
 
         let mut rows = vec![
+            nav_row(
+                "all-accounts",
+                IconName::Search,
+                "All Accounts",
+                self.across.is_some(),
+            )
+            .track(&track)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.load_across(cx);
+                this.find(&super::Find, window, cx);
+            }))
+            .into_any_element(),
             row(IconName::Grid, "All Items".into(), Filter::All, cx),
             row(IconName::Star, "Favorites".into(), Filter::Favorites, cx),
         ];

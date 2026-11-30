@@ -1,0 +1,205 @@
+//! Search across unlocked accounts. Choosing a result opens its owning vault.
+use gpui::{
+    AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div, px,
+    uniform_list,
+};
+use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
+use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
+
+use super::{VaultView, search_index};
+use crate::accounts::{self, Accounts, Request};
+use crate::backend;
+
+pub(super) struct Across {
+    index: Option<search_index::SearchIndex>,
+    visible: Vec<usize>,
+    /// Dropping the old task cancels delivery when the account snapshot changes.
+    _load: Task<()>,
+}
+
+impl VaultView {
+    pub(super) fn load_across(&mut self, cx: &mut Context<Self>) {
+        let accounts = self.accounts.clone();
+        let load = backend::request(
+            cx,
+            move |backend| Ok(search_index::load(backend, &accounts)),
+            |this, result, cx| {
+                if let Some(across) = &mut this.across {
+                    across.index = result.ok();
+                    this.filter_across(cx);
+                }
+            },
+        );
+        self.across = Some(Across {
+            index: None,
+            visible: Vec::new(),
+            _load: load,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn filter_across(&mut self, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        if let Some(across) = &mut self.across
+            && let Some(index) = &across.index
+        {
+            across.visible = index
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| row.item.matches(&query).then_some(i))
+                .collect();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_first_across(&mut self, cx: &mut Context<Self>) {
+        if let Some(across) = &self.across
+            && let Some(index) = &across.index
+            && let Some(&first) = across.visible.first()
+        {
+            let row = &index.rows[first];
+            self.open_across(&row.account, &row.item.summary.id, cx);
+        }
+    }
+
+    fn open_across(&self, account: &AccountId, item: &ItemId, cx: &mut Context<Self>) {
+        if Accounts::global(cx)
+            .read(cx)
+            .get(account)
+            .is_some_and(|owner| owner.state == LockState::Unlocked)
+        {
+            cx.emit(Request::OpenItem(account.clone(), item.clone()));
+        }
+    }
+
+    pub(super) fn render_across(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (height, fill, secondary) = (
+            theme.metrics.toolbar_height,
+            theme.colors.list,
+            theme.colors.text_secondary,
+        );
+        let toolbar = chrome::drag_region(
+            "all-accounts-toolbar",
+            div()
+                .h(height)
+                .flex_none()
+                .flex()
+                .items_center()
+                .px(px(12.))
+                .child(search_field(&self.search)),
+            window,
+            cx,
+        );
+        let across = self.across.as_ref().expect("rendering all accounts");
+        let account_status = self
+            .accounts
+            .iter()
+            .map(|account| {
+                let label = account_label(account, &self.accounts);
+                match account.state {
+                    LockState::Locked => format!("{label} (locked)"),
+                    LockState::SignedOut => format!("{label} (signed out)"),
+                    LockState::Unlocked
+                        if across
+                            .index
+                            .as_ref()
+                            .is_some_and(|index| index.failed.contains(&account.id)) =>
+                    {
+                        format!("{label} (unavailable)")
+                    }
+                    LockState::Unlocked => label,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let body = if across.index.is_none() {
+            div()
+                .p(px(12.))
+                .child("Loading accounts…")
+                .into_any_element()
+        } else if across.visible.is_empty() {
+            div().p(px(12.)).child("No Results").into_any_element()
+        } else {
+            uniform_list(
+                "all-accounts-results",
+                across.visible.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    let Some(across) = &this.across else {
+                        return Vec::new();
+                    };
+                    let Some(index) = &across.index else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|pos| {
+                            let row = index.rows.get(*across.visible.get(pos)?)?;
+                            let account = this
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == row.account && a.state == LockState::Unlocked)?;
+                            let name = account_label(account, &this.accounts);
+                            let item = &row.item.summary;
+                            let subtitle = item
+                                .subtitle
+                                .as_ref()
+                                .map_or_else(|| name.clone(), |user| format!("{user} · {name}"));
+                            let (owner, id) = (account.id.clone(), item.id.clone());
+                            Some(
+                                list_row(
+                                    ("all-accounts-result", pos),
+                                    item.name.clone(),
+                                    Some(subtitle.into()),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.open_across(&owner, &id, cx),
+                                )),
+                            )
+                        })
+                        .collect()
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(fill)
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .text_color(secondary)
+                    .child(account_status),
+            )
+            .child(body)
+            .into_any_element()
+    }
+}
+
+fn account_label(account: &Account, accounts: &[Account]) -> String {
+    let name = accounts::name(account);
+    let server = accounts::server_name(&account.server);
+    let ambiguous = accounts.iter().any(|other| {
+        other.id != account.id
+            && accounts::name(other) == name
+            && accounts::server_name(&other.server) == server
+    });
+    if ambiguous {
+        format!("{name} · {server} · {}", account.id)
+    } else {
+        format!("{name} · {server}")
+    }
+}

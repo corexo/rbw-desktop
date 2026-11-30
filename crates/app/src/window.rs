@@ -490,6 +490,7 @@ impl MainWindow {
     fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         match request {
             Request::Show(id) => self.show_account(id, window, cx),
+            Request::OpenItem(account, item) => self.open_item(account, item, window, cx),
             Request::AddAccount => self.add_account(window, cx),
             Request::CancelAdd => self.show_current(window, cx),
             Request::Locked(id) => self.locked_here = Some(id),

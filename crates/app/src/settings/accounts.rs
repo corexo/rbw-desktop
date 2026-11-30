@@ -6,12 +6,13 @@ use gpui::{
     AnyElement, App, Context, ElementId, Entity, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Window, div, px, relative,
 };
-use rbw_desktop_core::{Account, LockState, Server};
+use rbw_desktop_core::{Account, LockState};
 use rbw_desktop_ui::{
     ActiveTheme as _, ButtonStyle, IconName, avatar, button, card, setting_row, switch,
 };
 
 use super::store::Store;
+use crate::accounts::server_name;
 use crate::accounts::{self, Accounts};
 use crate::alerts;
 use crate::backend;
@@ -121,18 +122,6 @@ impl AccountsPage {
     }
 }
 
-/// How people know the server: its host name.
-fn server_name(server: &Server) -> String {
-    match server {
-        Server::BitwardenCom => "bitwarden.com".to_string(),
-        Server::BitwardenEu => "bitwarden.eu".to_string(),
-        Server::SelfHosted(url) => {
-            let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-            rest.split('/').next().unwrap_or(rest).to_string()
-        }
-    }
-}
-
 fn add_account(cx: &mut App) {
     window::with_main_window(cx, |main, window, cx| main.add_account(window, cx));
 }
@@ -159,6 +148,7 @@ impl Render for AccountsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbw_desktop_core::Server;
 
     #[test]
     fn servers_by_their_host() {
