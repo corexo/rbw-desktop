@@ -282,15 +282,37 @@ fn visible_position(items: &[Indexed], visible: &[usize], selected: &ItemId) -> 
     })
 }
 
-/// A hit from another view can be newer than this vault's cached snapshot.
-fn reload_for_reveal(items: &mut Load<Arc<Vec<Indexed>>>, selected: &ItemId) -> bool {
-    match items {
-        Load::Loading => false,
-        Load::Ready(rows) if rows.iter().any(|row| row.summary.id == *selected) => false,
-        _ => {
-            *items = Load::Loading;
-            true
+/// The explicit result opened from a different view. Even when the cache
+/// contains it now, an in-flight refresh can remove it.
+#[derive(Default)]
+struct PendingReveal(Option<ItemId>);
+
+impl PendingReveal {
+    /// Remember the target and request a load if the current snapshot lacks it.
+    fn request(&mut self, items: &mut Load<Arc<Vec<Indexed>>>, selected: &ItemId) -> bool {
+        self.0 = Some(selected.clone());
+        match items {
+            Load::Loading => false,
+            Load::Ready(rows) if rows.iter().any(|row| row.summary.id == *selected) => false,
+            _ => {
+                *items = Load::Loading;
+                true
+            }
         }
+    }
+
+    fn selection_changed(&mut self, selected: Option<&ItemId>) {
+        if self.0.as_ref() != selected {
+            self.0 = None;
+        }
+    }
+
+    fn missing_after_refresh(&mut self, items: &Load<Arc<Vec<Indexed>>>) -> bool {
+        self.0.take().is_some_and(|target| {
+            items
+                .ready()
+                .is_some_and(|rows| !rows.iter().any(|row| row.summary.id == target))
+        })
     }
 }
 
@@ -410,6 +432,7 @@ pub struct VaultView {
     /// edge of.
     drew: std::ops::Range<usize>,
     selected: Option<ItemId>,
+    pending_reveal: PendingReveal,
     /// The selection's row among `visible`, kept with them.
     selected_index: Option<usize>,
     /// Where the selection's highlight is drawn, in rows, as it slides.
@@ -517,6 +540,7 @@ impl VaultView {
             prefetched: 0..0,
             drew: 0..0,
             selected: None,
+            pending_reveal: PendingReveal::default(),
             selected_index: None,
             highlight_at: None,
             highlight_jumps: false,
@@ -666,10 +690,6 @@ impl VaultView {
                 })
             },
             |this, result, cx| {
-                // A selected ID on a loading list was requested explicitly. If it
-                // has disappeared from the fresh result, leave the detail empty.
-                let awaiting_selection =
-                    matches!(this.items, Load::Loading) && this.selected.is_some();
                 match result {
                     Ok(loaded) => {
                         if let Some(icons) = loaded.icons {
@@ -720,12 +740,7 @@ impl VaultView {
                         this.holds = Holds::default();
                     }
                 }
-                let requested_missing = awaiting_selection
-                    && this.items.ready().is_some()
-                    && this
-                        .selected
-                        .as_ref()
-                        .is_some_and(|id| this.summary(id).is_none());
+                let requested_missing = this.pending_reveal.missing_after_refresh(&this.items);
                 this.refilter_local(!requested_missing, cx);
                 if requested_missing {
                     this.show_error(&Error::NotFound, cx);
@@ -883,6 +898,7 @@ impl VaultView {
     /// Selects an item; `by_pointer` when it was clicked, which counts as
     /// using it.
     fn select_by(&mut self, item: Option<ItemId>, by_pointer: bool, cx: &mut Context<Self>) {
+        self.pending_reveal.selection_changed(item.as_ref());
         if by_pointer && let Some(item) = &item {
             recent::used(&self.account.id, item, cx);
         }
@@ -1081,7 +1097,7 @@ impl VaultView {
         self.filter = Filter::All;
         self.only = Only::default();
         window.focus(&self.list_focus, cx);
-        if reload_for_reveal(&mut self.items, &item) {
+        if self.pending_reveal.request(&mut self.items, &item) {
             self.visible.clear();
             self.selected_index = None;
             self.reload(cx);
@@ -1482,13 +1498,14 @@ mod tests {
     fn opening_a_new_search_hit_waits_for_a_snapshot_that_contains_it() {
         let older = item("Cached login", ItemKind::Login);
         let target = item("New login", ItemKind::Login);
+        let mut reveal = PendingReveal::default();
         let mut items = Load::Ready(Arc::new(index(vec![older.clone()])));
-        assert!(reload_for_reveal(&mut items, &target.id));
+        assert!(reveal.request(&mut items, &target.id));
         assert!(matches!(items, Load::Loading));
-        assert!(!reload_for_reveal(&mut items, &target.id));
+        assert!(!reveal.request(&mut items, &target.id));
 
         items = Load::Ready(Arc::new(index(vec![older, target.clone()])));
-        assert!(!reload_for_reveal(&mut items, &target.id));
+        assert!(!reveal.missing_after_refresh(&items));
         let items = items.ready().unwrap();
         let rows = visible(
             items,
@@ -1500,6 +1517,31 @@ mod tests {
         );
         let position = visible_position(items, &rows, &target.id).unwrap();
         assert_eq!(items[rows[position]].summary.id, target.id);
+    }
+
+    #[test]
+    fn a_cached_hit_removed_by_an_in_flight_refresh_cannot_fall_back_to_another_item() {
+        let survivor = item("Cached login", ItemKind::Login);
+        let target = item("Selected login", ItemKind::Login);
+        let mut items = Load::Ready(Arc::new(index(vec![survivor.clone(), target.clone()])));
+        let mut reveal = PendingReveal::default();
+        assert!(!reveal.request(&mut items, &target.id));
+        reveal.selection_changed(Some(&target.id));
+        items = Load::Ready(Arc::new(index(vec![survivor])));
+        assert!(reveal.missing_after_refresh(&items));
+        assert!(!reveal.missing_after_refresh(&items));
+    }
+
+    #[test]
+    fn moving_to_another_item_cancels_the_pending_reveal() {
+        let target = item("Former selection", ItemKind::Login);
+        let other = item("Current selection", ItemKind::Login);
+        let mut items = Load::Ready(Arc::new(index(vec![other.clone(), target.clone()])));
+        let mut reveal = PendingReveal::default();
+        reveal.request(&mut items, &target.id);
+        reveal.selection_changed(Some(&other.id));
+        items = Load::Ready(Arc::new(index(vec![other])));
+        assert!(!reveal.missing_after_refresh(&items));
     }
 
     #[test]
