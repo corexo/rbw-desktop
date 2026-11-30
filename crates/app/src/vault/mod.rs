@@ -462,8 +462,7 @@ impl VaultView {
             &search,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change if this.across.is_some() => this.filter_across(cx),
-                InputEvent::Change => this.refilter(cx),
+                InputEvent::Change => this.query_changed(cx),
                 InputEvent::PressEnter { .. } if this.across.is_some() => {
                     this.open_selected_across(cx)
                 }
@@ -928,6 +927,14 @@ impl VaultView {
             .update(cx, |search, cx| search.focus(window, cx));
     }
 
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        if self.across.is_some() {
+            self.filter_across(cx);
+        } else {
+            self.refilter(cx);
+        }
+    }
+
     /// Escape: empties the search, showing every item again with the
     /// selection kept; with nothing to clear, the list takes the keyboard.
     fn clear_search(&mut self, _: &ClearSearch, window: &mut Window, cx: &mut Context<Self>) {
@@ -937,7 +944,7 @@ impl VaultView {
         } else {
             self.search
                 .update(cx, |search, cx| search.set_value("", window, cx));
-            self.refilter(cx);
+            self.query_changed(cx);
         }
     }
 
