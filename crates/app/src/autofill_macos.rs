@@ -312,6 +312,7 @@ fn visible_peer(document: &str, title: &str) -> Option<String> {
     // not enough, as the same field might be reused for a different host.
     let authority = document.strip_prefix("vnc://")?;
     let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let document_names_port = authority.contains(':');
     let (host, port) = match authority.split_once(':') {
         Some((host, port)) => (host, parse_port(port)?),
         None => (authority, 5900),
@@ -340,7 +341,7 @@ fn visible_peer(document: &str, title: &str) -> Option<String> {
             if port_in_title.is_some_and(|number| parse_port(number) != Some(port)) {
                 return None;
             }
-            visible = true;
+            visible |= !document_names_port || port_in_title.is_some();
         }
     }
     visible.then(|| format!("{}:{port}", host.to_ascii_lowercase()))
@@ -733,10 +734,11 @@ mod tests {
     fn peer_must_match_document_and_visible_title() {
         let title = "Connect to Synthetic.TEST";
         assert_eq!(
-            visible_peer("vnc://synthetic.test:5901/", title).as_deref(),
-            Some("synthetic.test:5901"),
+            visible_peer("vnc://synthetic.test/", title).as_deref(),
+            Some("synthetic.test:5900"),
         );
         for title in [
+            "Connect to synthetic.test",
             "Connect to synthetic.test:5902",
             "Connect to synthetic.test:abc",
             "Connect to synthetic.test:5901, synthetic.test:5902",

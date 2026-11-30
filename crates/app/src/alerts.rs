@@ -58,7 +58,7 @@ impl Alerts {
         confirmation: Confirmation,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Window, &mut App) + 'static,
+        then: impl FnOnce(ConfirmEvent, &mut Window, &mut App) + 'static,
     ) {
         let dialog = cx.new(|cx| ConfirmDialog::new(confirmation, cx));
         let mut then = Some(then);
@@ -69,10 +69,9 @@ impl Alerts {
                     if let Some(focus) = this.focus_return.take() {
                         window.focus(&focus, cx);
                     }
-                    if *event == ConfirmEvent::Confirmed
-                        && let Some(then) = then.take()
-                    {
-                        window.defer(cx, then);
+                    if let Some(then) = then.take() {
+                        let outcome = *event;
+                        window.defer(cx, move |window, cx| then(outcome, window, cx));
                     }
                     cx.notify();
                 }),
@@ -102,6 +101,20 @@ pub fn confirm(
     window: &mut Window,
     cx: &mut App,
     then: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    confirm_with_result(confirmation, window, cx, move |outcome, window, cx| {
+        if outcome == ConfirmEvent::Confirmed {
+            then(window, cx);
+        }
+    });
+}
+
+/// Reports the user's confirmation or cancellation after the dialog closes.
+pub fn confirm_with_result(
+    confirmation: Confirmation,
+    window: &mut Window,
+    cx: &mut App,
+    then: impl FnOnce(ConfirmEvent, &mut Window, &mut App) + 'static,
 ) {
     window.defer(cx, move |window, cx| {
         if let Some(alerts) = Alerts::of(window, cx) {

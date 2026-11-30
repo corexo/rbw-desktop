@@ -327,11 +327,22 @@ impl VaultView {
         &self,
         entry: String,
         target: String,
+        checking: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let (height, fill) = (theme.metrics.toolbar_height, theme.colors.list);
+        let title = if checking {
+            "Checking Target"
+        } else {
+            "Target Check Ready"
+        };
+        let instruction = if checking {
+            "The preview checks the same window and field again."
+        } else {
+            "Return to the same password field and press ⌘⇧⌥F again. The preview does not read or fill the password."
+        };
         let toolbar = chrome::drag_region(
             "prepared-autofill-toolbar",
             div()
@@ -339,7 +350,7 @@ impl VaultView {
                 .flex()
                 .items_center()
                 .px(px(12.))
-                .child(div().flex_1().child("Target Check Ready"))
+                .child(div().flex_1().child(title))
                 .children(chrome::window_buttons(chrome::Side::End, window, cx)),
             window,
             cx,
@@ -360,7 +371,7 @@ impl VaultView {
                     .p(px(12.))
                     .child(entry)
                     .child(target)
-                    .child("Return to the same password field and press ⌘⇧⌥F again. The preview does not read or fill the password.")
+                    .child(instruction)
                     .child(
                         button("cancel-prepared-autofill")
                             .label("Cancel Target Check")
@@ -381,10 +392,10 @@ impl VaultView {
     ) -> AnyElement {
         #[cfg(all(target_os = "macos", feature = "native-autofill"))]
         if let Some(expires) = self.across.as_ref().and_then(|across| across.autofill)
-            && let Some(entry) = autofill::confirmed_label(expires, cx)
+            && let Some((entry, checking)) = autofill::confirmed_label(expires, cx)
             && let Some(target) = autofill::target_name(expires, cx)
         {
-            return self.render_prepared_autofill(entry, target, window, cx);
+            return self.render_prepared_autofill(entry, target, checking, window, cx);
         }
         let theme = cx.theme();
         let (height, fill, secondary) = (

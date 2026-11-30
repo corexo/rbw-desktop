@@ -13,7 +13,7 @@ use gpui::{App, AppContext as _, FocusHandle, Global, Subscription, Task, Window
 use rbw_desktop_core::{Account, ItemId};
 #[cfg(test)]
 use rbw_desktop_core::{Backend, Error, ItemContent, Secret};
-use rbw_desktop_ui::Confirmation;
+use rbw_desktop_ui::{ConfirmEvent, Confirmation};
 
 #[cfg(test)]
 use crate::accounts::read_from_unlocked_profile;
@@ -296,10 +296,36 @@ fn check_deadline(expires: Instant, now: Instant) -> Result<(), Abort> {
     }
 }
 
+struct Inspection {
+    expires: Instant,
+    selected: Selection,
+    target: String,
+}
+
+impl Inspection {
+    fn is_live(&self, current: Option<&Account>, now: Instant) -> bool {
+        now < self.expires
+            && current.is_some_and(|owner| same_unlocked_profile(&self.selected.account, owner))
+    }
+
+    fn outcome(
+        &self,
+        current: Option<&Account>,
+        now: Instant,
+        verification: Result<(), Abort>,
+    ) -> Option<&'static str> {
+        self.is_live(current, now).then(|| match verification {
+            Ok(()) => "Target verified. This macOS preview cannot fill the password.",
+            Err(error) => error.message(),
+        })
+    }
+}
+
 struct Autofill {
     accessibility: macos::Accessibility,
     busy: bool,
     pending: Option<Pending<macos::NativeTarget>>,
+    inspection: Option<Inspection>,
     _accounts: Subscription,
     _hotkey: macos::Hotkey,
     _events: Task<()>,
@@ -358,6 +384,18 @@ pub fn init(cx: &mut App) {
             .as_ref()
             .filter(|pending| pending.selection().is_some_and(|s| !unlocked(&s.account)))
             .map(|pending| pending.expires);
+        let cancel_at = cancel_at.or_else(|| {
+            state
+                .inspection
+                .as_ref()
+                .filter(|inspection| {
+                    !inspection.is_live(
+                        accounts.get(&inspection.selected.account.id),
+                        Instant::now(),
+                    )
+                })
+                .map(|inspection| inspection.expires)
+        });
         if let Some(expires) = cancel_at {
             cancel(expires, cx);
             clear_chooser(expires, cx);
@@ -367,6 +405,7 @@ pub fn init(cx: &mut App) {
         accessibility,
         busy: false,
         pending: None,
+        inspection: None,
         _accounts: accounts,
         _hotkey: hotkey,
         _events: events,
@@ -378,7 +417,6 @@ fn on_shortcut(cx: &mut App) {
         return;
     }
     if let Some(pending) = cx.global_mut::<Autofill>().pending.take() {
-        clear_chooser(pending.expires, cx);
         verify_prepared(pending, cx);
         return;
     }
@@ -434,20 +472,33 @@ fn show_chooser(pending: Pending<macos::NativeTarget>, cx: &mut App) {
 }
 
 pub fn target_name(expires: Instant, cx: &App) -> Option<String> {
-    cx.try_global::<Autofill>()?
+    let state = cx.try_global::<Autofill>()?;
+    if let Some(inspection) = state.inspection.as_ref()
+        && inspection.expires == expires
+    {
+        return Some(inspection.target.clone());
+    }
+    state
         .pending
         .as_ref()
         .filter(|pending| pending.expires == expires && Instant::now() < expires)
         .map(|pending| pending.target.label().to_owned())
 }
 
-pub fn confirmed_label(expires: Instant, cx: &App) -> Option<String> {
-    let pending = cx.try_global::<Autofill>()?.pending.as_ref()?;
+pub fn confirmed_label(expires: Instant, cx: &App) -> Option<(String, bool)> {
+    let state = cx.try_global::<Autofill>()?;
+    if let Some(inspection) = state.inspection.as_ref()
+        && inspection.expires == expires
+    {
+        let selected = &inspection.selected;
+        return Some((format!("{} · {}", selected.name, selected.owner), true));
+    }
+    let pending = state.pending.as_ref()?;
     if pending.expires != expires || Instant::now() >= expires {
         return None;
     }
     let selection = pending.confirmed()?;
-    Some(format!("{} · {}", selection.name, selection.owner))
+    Some((format!("{} · {}", selection.name, selection.owner), false))
 }
 
 fn revoke<T>(pending: &mut Option<Pending<T>>, expires: Instant) {
@@ -461,7 +512,15 @@ fn revoke<T>(pending: &mut Option<Pending<T>>, expires: Instant) {
 
 pub fn cancel(expires: Instant, cx: &mut App) {
     if cx.try_global::<Autofill>().is_some() {
-        revoke(&mut cx.global_mut::<Autofill>().pending, expires);
+        let state = cx.global_mut::<Autofill>();
+        revoke(&mut state.pending, expires);
+        if state
+            .inspection
+            .as_ref()
+            .is_some_and(|inspection| inspection.expires == expires)
+        {
+            state.inspection = None;
+        }
     }
 }
 
@@ -472,6 +531,33 @@ fn clear_chooser(expires: Instant, cx: &mut App) {
                 main.update(cx, |main, cx| main.clear_autofill(expires, cx));
             })
             .ok();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DialogOutcome {
+    Prepared,
+    Cancelled,
+    Expired,
+}
+
+fn dialog_closed<T: Destination>(
+    pending: &mut Option<Pending<T>>,
+    expires: Instant,
+    selection: &Selection,
+    outcome: ConfirmEvent,
+    now: Instant,
+) -> DialogOutcome {
+    if outcome == ConfirmEvent::Cancelled {
+        revoke(pending, expires);
+        DialogOutcome::Cancelled
+    } else if pending
+        .as_mut()
+        .is_some_and(|pending| pending.confirm(expires, selection, now))
+    {
+        DialogOutcome::Prepared
+    } else {
+        DialogOutcome::Expired
     }
 }
 
@@ -498,7 +584,7 @@ pub fn choose(
     {
         return;
     }
-    alerts::confirm(
+    alerts::confirm_with_result(
         Confirmation {
             title: format!("Preview Autofill in {target}?").into(),
             message: format!(
@@ -511,37 +597,75 @@ pub fn choose(
         },
         window,
         cx,
-        move |window, cx| {
-            if cx
-                .global_mut::<Autofill>()
-                .pending
-                .as_mut()
-                .is_some_and(|pending| pending.confirm(expires, &selection, Instant::now()))
-            {
-                window.focus(&prepared_focus, cx);
-                window.refresh();
-            } else {
-                alerts::toast("Autofill selection changed or expired.", window, cx);
+        move |outcome, window, cx| {
+            let state = cx.global_mut::<Autofill>();
+            match dialog_closed(
+                &mut state.pending,
+                expires,
+                &selection,
+                outcome,
+                Instant::now(),
+            ) {
+                DialogOutcome::Prepared => {
+                    window.focus(&prepared_focus, cx);
+                    window.refresh();
+                }
+                DialogOutcome::Cancelled => {
+                    cx.defer(move |cx| clear_chooser(expires, cx));
+                }
+                DialogOutcome::Expired => {
+                    alerts::toast("Autofill selection changed or expired.", window, cx);
+                }
             }
         },
     );
 }
 
 fn verify_prepared(pending: Pending<macos::NativeTarget>, cx: &mut App) {
-    cx.global_mut::<Autofill>().busy = true;
+    let expires = pending.expires;
+    let Some(selected) = pending.confirmed().cloned() else {
+        clear_chooser(expires, cx);
+        show_message(Abort::Unconfirmed.message(), cx);
+        return;
+    };
+    let state = cx.global_mut::<Autofill>();
+    state.busy = true;
+    state.inspection = Some(Inspection {
+        expires,
+        selected,
+        target: pending.target.label().to_owned(),
+    });
+    refresh_chooser(cx);
+
     let verification = cx.background_spawn(async move { pending.verify(Instant::now()) });
     cx.spawn(async move |cx| {
         let verification = verification.await;
         cx.update(|cx| {
-            cx.global_mut::<Autofill>().busy = false;
-            let message = match verification {
-                Ok(()) => "Target verified. This macOS preview cannot fill the password.",
-                Err(error) => error.message(),
+            let state = cx.global_mut::<Autofill>();
+            state.busy = false;
+            let Some(inspection) = state
+                .inspection
+                .take()
+                .filter(|inspection| inspection.expires == expires)
+            else {
+                return;
             };
-            show_message(message, cx);
+            let current = Accounts::global(cx);
+            let current = current.read(cx).get(&inspection.selected.account.id);
+            let outcome = inspection.outcome(current, Instant::now(), verification);
+            clear_chooser(expires, cx);
+            if let Some(message) = outcome {
+                show_message(message, cx);
+            }
         });
     })
     .detach();
+}
+
+fn refresh_chooser(cx: &mut App) {
+    if let Some((handle, _)) = window::find_window::<window::MainWindow>(cx) {
+        handle.update(cx, |_, window, _| window.refresh()).ok();
+    }
 }
 
 #[cfg(test)]
@@ -811,6 +935,102 @@ mod tests {
             Err(TargetError::Changed)
         );
         assert_eq!(writes.get(), 0);
+    }
+
+    #[test]
+    fn cancelling_the_confirmation_discards_the_old_request_and_allows_restart() {
+        let backend = FakeBackend::new();
+        let selection = Selection {
+            account: backend.accounts().unwrap()[0].clone(),
+            item: ItemId("preview".into()),
+            name: "Synthetic Login".into(),
+            owner: "Test Account".into(),
+        };
+        let status = Cell::new(Ok(()));
+        let writes = Cell::new(0);
+        let target = || TestDestination {
+            status: &status,
+            writes: &writes,
+        };
+        let now = Instant::now();
+        let mut first = Pending::authorize(Ok(target()), now).unwrap();
+        let expires = first.expires;
+        assert!(first.select(expires, selection.clone(), now));
+
+        // Both Escape and the Cancel button emit this dialog result.
+        let mut pending = Some(first);
+        assert_eq!(
+            dialog_closed(
+                &mut pending,
+                expires,
+                &selection,
+                ConfirmEvent::Cancelled,
+                now
+            ),
+            DialogOutcome::Cancelled,
+        );
+        assert!(pending.is_none());
+
+        let revised = now + Duration::from_secs(1);
+        let mut next = Pending::authorize(Ok(target()), revised).unwrap();
+        let next_expires = next.expires;
+        assert!(next.select(next_expires, selection.clone(), revised));
+        let mut pending = Some(next);
+        assert_eq!(
+            dialog_closed(
+                &mut pending,
+                expires,
+                &selection,
+                ConfirmEvent::Cancelled,
+                revised
+            ),
+            DialogOutcome::Cancelled,
+        );
+        assert_eq!(
+            dialog_closed(
+                &mut pending,
+                next_expires,
+                &selection,
+                ConfirmEvent::Confirmed,
+                revised
+            ),
+            DialogOutcome::Prepared,
+        );
+        assert_eq!(pending.unwrap().verify(revised), Ok(()));
+        assert_eq!(writes.get(), 0);
+    }
+
+    #[test]
+    fn a_late_success_is_suppressed_after_the_source_locks_or_changes() {
+        let backend = FakeBackend::new();
+        let id = backend.accounts().unwrap()[0].id.clone();
+        backend.unlock_now(&id);
+        let expected = backend.account(&id).unwrap();
+        let now = Instant::now();
+        let inspection = Inspection {
+            expires: now + LIFETIME,
+            selected: Selection {
+                account: expected.clone(),
+                item: ItemId("preview".into()),
+                name: "Synthetic Login".into(),
+                owner: "Test Account".into(),
+            },
+            target: "Screen Sharing · synthetic.test:5900".into(),
+        };
+        assert!(inspection.outcome(Some(&expected), now, Ok(())).is_some());
+
+        backend.lock(&id).unwrap();
+        assert_eq!(
+            inspection.outcome(Some(&backend.account(&id).unwrap()), now, Ok(())),
+            None
+        );
+        let mut replaced = expected.clone();
+        replaced.email = Some("replaced@example.invalid".into());
+        assert_eq!(inspection.outcome(Some(&replaced), now, Ok(())), None);
+        assert_eq!(
+            inspection.outcome(Some(&expected), inspection.expires, Ok(())),
+            None
+        );
     }
 
     #[test]
