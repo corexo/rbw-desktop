@@ -486,6 +486,11 @@ pub struct VaultView {
 impl EventEmitter<Request> for VaultView {}
 
 impl VaultView {
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn shown_item<'a>(&self, cx: &'a App) -> Option<&'a Item> {
+        self.detail.read(cx).item()
+    }
+
     pub fn new(
         account: Account,
         accounts: Vec<Account>,
