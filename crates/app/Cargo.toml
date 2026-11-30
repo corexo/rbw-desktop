@@ -10,6 +10,8 @@ publish = false
 [features]
 # Prints how long each window takes to draw, for tools/perf.
 frame-stats = ["gpui/profiler"]
+# Experimental direct write to verified native macOS password fields.
+native-autofill = ["dep:core-foundation"]
 
 [dependencies]
 env_logger = "0.11"
@@ -26,6 +28,7 @@ rbw-desktop-ui = { path = "../ui" }
 ksni = { version = "0.3.7", default-features = false, features = ["async-io"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", optional = true }
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3"
 tray-icon = { version = "0.26.1", default-features = false }

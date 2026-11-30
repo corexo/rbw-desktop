@@ -1,4 +1,4 @@
-//! Search across unlocked accounts. Choosing a result opens its owning vault.
+//! Search across unlocked accounts, including the native autofill chooser.
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, ScrollStrategy,
     Styled as _, Task, UniformListScrollHandle, Window, div, px, uniform_list,
@@ -6,8 +6,13 @@ use gpui::{
 use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
 use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
 
+#[cfg(all(target_os = "macos", feature = "native-autofill"))]
+use std::time::Instant;
+
 use super::{VaultView, across_code::CodeAction, search_index};
 use crate::accounts::{self, Accounts};
+#[cfg(all(target_os = "macos", feature = "native-autofill"))]
+use crate::autofill;
 use crate::backend;
 
 pub(super) struct Across {
@@ -18,6 +23,8 @@ pub(super) struct Across {
     /// The selection to restore after a refresh, including a refresh superseding another.
     restore: Option<(AccountId, ItemId)>,
     scroll: UniformListScrollHandle,
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    autofill: Option<Instant>,
     /// Dropping the old task cancels delivery when the account snapshot changes.
     _load: Task<()>,
 }
@@ -31,6 +38,8 @@ impl Across {
             selected: 0,
             restore,
             scroll: UniformListScrollHandle::new(),
+            #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+            autofill: None,
             _load: load,
         }
     }
@@ -54,7 +63,16 @@ impl Across {
             .rows
             .iter()
             .enumerate()
-            .filter_map(|(i, row)| row.item.matches(query).then_some(i))
+            .filter_map(|(i, row)| {
+                #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+                if self.autofill.is_some()
+                    && (row.item.summary.kind != rbw_desktop_core::ItemKind::Login
+                        || row.item.summary.reprompt)
+                {
+                    return None;
+                }
+                row.item.matches(query).then_some(i)
+            })
             .collect();
         self.selected = self
             .restore
@@ -98,8 +116,33 @@ impl VaultView {
             .as_mut()
             .map(|across| across.action.on_refresh(&self.accounts))
             .unwrap_or_default();
-        self.across = Some(Across::loading(restore, load, action));
+        let next = Across::loading(restore, load, action);
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        let next = Across {
+            autofill: self.across.as_ref().and_then(|across| across.autofill),
+            ..next
+        };
+        self.across = Some(next);
         cx.notify();
+    }
+
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    pub(crate) fn show_autofill(
+        &mut self,
+        expires: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_across_code();
+        self.load_across(cx);
+        if let Some(across) = &mut self.across {
+            across.autofill = Some(expires);
+            across.restore = None;
+        }
+        self.search.update(cx, |search, cx| {
+            search.set_value("", window, cx);
+            search.focus(window, cx);
+        });
     }
 
     pub(super) fn filter_across(&mut self, cx: &mut Context<Self>) {
@@ -113,9 +156,50 @@ impl VaultView {
     }
 
     pub(crate) fn leave_across(&mut self, cx: &mut Context<Self>) {
-        if self.across.take().is_some() {
+        if self.discard_across(cx) {
             self.refilter(cx);
             cx.notify();
+        }
+    }
+
+    pub(super) fn discard_across(&mut self, _cx: &mut gpui::App) -> bool {
+        let Some(across) = self.across.take() else {
+            return false;
+        };
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        if let Some(expires) = across.autofill {
+            autofill::cancel(expires, _cx);
+        }
+        drop(across);
+        true
+    }
+
+    pub(super) fn autofill_active(&self) -> bool {
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        {
+            self.across
+                .as_ref()
+                .is_some_and(|across| across.autofill.is_some())
+        }
+        #[cfg(not(all(target_os = "macos", feature = "native-autofill")))]
+        false
+    }
+
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    pub(crate) fn dismiss_autofill(&mut self, cx: &mut Context<Self>) {
+        if let Some(expires) = self.across.as_ref().and_then(|across| across.autofill) {
+            autofill::cancel(expires, cx);
+            self.clear_autofill(expires, cx);
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    pub(crate) fn clear_autofill(&mut self, expires: Instant, cx: &mut Context<Self>) {
+        if let Some(across) = &mut self.across
+            && across.autofill == Some(expires)
+        {
+            across.autofill = None;
+            self.filter_across(cx);
         }
     }
 
@@ -138,16 +222,48 @@ impl VaultView {
         self.across.as_ref()?.selected_row()
     }
 
-    pub(super) fn open_selected_across(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_selected_across(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = self.selected_across_row() {
-            self.open_across(row, cx);
+            self.open_across(row, window, cx);
         }
     }
 
-    fn open_across(&self, row: &search_index::SearchRow, cx: &mut Context<Self>) {
-        if let Some(request) = row.open_request(Accounts::global(cx).read(cx).list()) {
-            cx.emit(request);
+    fn open_across(
+        &self,
+        row: &search_index::SearchRow,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let accounts = Accounts::global(cx);
+        let accounts = accounts.read(cx);
+        let Some(request) = row.open_request(accounts.list()) else {
+            return;
+        };
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        if let Some(expires) = self.across.as_ref().and_then(|across| across.autofill) {
+            if let Some(owner) = self
+                .accounts
+                .iter()
+                .find(|account| account.id == row.account)
+                && accounts
+                    .get(&row.account)
+                    .is_some_and(|current| crate::accounts::same_unlocked_profile(owner, current))
+                && row.item.summary.kind == rbw_desktop_core::ItemKind::Login
+                && !row.item.summary.reprompt
+            {
+                autofill::choose(
+                    expires,
+                    owner.clone(),
+                    row.item.summary.id.clone(),
+                    row.item.summary.name.to_string(),
+                    account_label(owner, &self.accounts),
+                    _window,
+                    cx,
+                );
+            }
+            return;
         }
+        cx.emit(request);
     }
 
     pub(super) fn render_across(
@@ -237,10 +353,10 @@ impl VaultView {
                                 pos == across.selected,
                             )
                             .accessibility_label(accessible)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.open_across(&target, cx)),
-                            );
-                            let code = item.has_code.then(|| {
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| this.open_across(&target, window, cx),
+                            ));
+                            let code = (item.has_code && !this.autofill_active()).then(|| {
                                 super::across_code::copy_button(row, account, &name, pos, cx)
                             });
                             Some(
@@ -259,7 +375,17 @@ impl VaultView {
             .min_h_0()
             .into_any_element()
         };
-        div()
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        let destination = across.autofill.and_then(|expires| {
+            let target = autofill::target_name(expires, cx)?;
+            Some(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .child(format!("Fill Password in {target}")),
+            )
+        });
+        let result = div()
             .key_context("AccountSearch")
             .flex_1()
             .min_w_0()
@@ -275,8 +401,10 @@ impl VaultView {
                     .text_color(secondary)
                     .child(account_status),
             )
-            .child(body)
-            .into_any_element()
+            .child(body);
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        let result = result.children(destination);
+        result.into_any_element()
     }
 }
 
@@ -300,6 +428,30 @@ mod tests {
     use super::*;
     use crate::accounts::Request;
     use rbw_desktop_core::{Backend, FakeBackend, ItemKind};
+
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    #[test]
+    fn leaving_the_autofill_chooser_restores_every_search_item_kind() {
+        let backend = FakeBackend::new();
+        for account in backend.accounts().unwrap() {
+            backend.unlock_now(&account.id);
+        }
+        let mut across = Across::loading(None, Task::ready(()), CodeAction::default());
+        across.index = Some(search_index::load(&backend, &backend.accounts().unwrap()));
+        across.autofill = Some(Instant::now());
+        across.filter("");
+        let count = across.visible.len();
+        let index = across.index.as_ref().unwrap();
+        assert!(count > 0);
+        assert!(across.visible.iter().all(|&row| {
+            let item = &index.rows[row].item.summary;
+            item.kind == ItemKind::Login && !item.reprompt
+        }));
+
+        across.autofill = None;
+        across.filter("");
+        assert!(across.visible.len() > count);
+    }
 
     #[test]
     fn clearing_the_combined_query_restores_hidden_matches() {

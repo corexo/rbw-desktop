@@ -170,6 +170,8 @@ impl VaultView {
             .track(&track)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.cancel_across_code();
+                #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+                this.dismiss_autofill(cx);
                 this.load_across(cx);
                 this.find(&super::Find, window, cx);
             }))

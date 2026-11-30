@@ -126,7 +126,7 @@ impl VaultView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locking {
+        if self.locking || self.autofill_active() {
             return;
         }
         if !same_unlocked_owner(&owner, Accounts::global(cx).read(cx).list()) {
@@ -149,6 +149,7 @@ impl VaultView {
                 this.cancel_across_code();
                 if this.across.is_none()
                     || this.locking
+                    || this.autofill_active()
                     || !same_unlocked_owner(&expected_owner, Accounts::global(cx).read(cx).list())
                 {
                     return;
