@@ -72,40 +72,33 @@ impl Across {
 }
 
 impl VaultView {
-    pub(super) fn load_across(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn load_across(&mut self, cx: &mut Context<Self>) {
         let restore = self.across.as_ref().and_then(Across::selection_to_restore);
         // A pending local item action must not open an editor or reprompt here.
         self.menu_task = Task::ready(());
         self.select(None, cx);
         let accounts = self.accounts.clone();
-        let load = backend::request_in(
-            window,
+        let load = backend::request(
             cx,
             move |backend| Ok(search_index::load(backend, &accounts)),
-            |this, result, window, cx| {
+            |this, result, cx| {
                 let query = this.query(cx);
                 if let Some(across) = &mut this.across {
-                    let closed_prompt = result
-                        .as_ref()
-                        .is_ok_and(|index| across.action.validate(index));
+                    if let Ok(index) = &result {
+                        across.action.validate(index);
+                    }
                     across.index = result.ok();
                     across.filter(&query);
-                    if closed_prompt {
-                        this.find(&super::Find, window, cx);
-                    }
                     cx.notify();
                 }
             },
         );
-        let (action, closed_prompt) = self
+        let action = self
             .across
             .as_mut()
             .map(|across| across.action.on_refresh(&self.accounts))
             .unwrap_or_default();
         self.across = Some(Across::loading(restore, load, action));
-        if closed_prompt {
-            self.find(&super::Find, window, cx);
-        }
         cx.notify();
     }
 
@@ -162,9 +155,6 @@ impl VaultView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(prompt) = self.render_code_prompt(cx) {
-            return prompt;
-        }
         let theme = cx.theme();
         let (height, fill, secondary) = (
             theme.metrics.toolbar_height,
@@ -250,9 +240,9 @@ impl VaultView {
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.open_across(&target, cx)),
                             );
-                            let code = item
-                                .has_code
-                                .then(|| super::across_code::copy_button(row, &name, pos, cx));
+                            let code = item.has_code.then(|| {
+                                super::across_code::copy_button(row, account, &name, pos, cx)
+                            });
                             Some(
                                 div()
                                     .flex()

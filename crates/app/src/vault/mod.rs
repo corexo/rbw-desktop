@@ -111,7 +111,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", SelectNext, Some("AccountSearch > Input")),
         KeyBinding::new("up", SelectPrevious, Some("AccountSearch > Input")),
         KeyBinding::new("escape", ClearSearch, Some("AccountSearch > Input")),
-        KeyBinding::new("escape", ClearSearch, Some("AccountCode > Input")),
         KeyBinding::new("down", SelectNext, Some("VaultList")),
         KeyBinding::new("up", SelectPrevious, Some("VaultList")),
         KeyBinding::new("shift-f10", OpenContextMenu, Some("VaultList")),
@@ -627,7 +626,6 @@ impl VaultView {
         &mut self,
         account: Account,
         accounts: Vec<Account>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if account == self.account && accounts == self.accounts {
@@ -638,7 +636,7 @@ impl VaultView {
         self.account = account;
         self.accounts = accounts;
         if self.across.is_some() {
-            self.load_across(window, cx);
+            self.load_across(cx);
         }
         if synced {
             self.reload(cx);
@@ -972,10 +970,6 @@ impl VaultView {
     }
 
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.code_prompt() {
-            window.focus(&prompt.focus_handle(cx), cx);
-            return;
-        }
         self.search
             .update(cx, |search, cx| search.focus(window, cx));
     }
@@ -1392,9 +1386,7 @@ impl AccountMenu for VaultView {
 
 impl Focusable for VaultView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if let Some(prompt) = self.code_prompt() {
-            prompt.focus_handle(cx)
-        } else if self.across.is_some() {
+        if self.across.is_some() {
             self.search.focus_handle(cx)
         } else {
             self.list_focus.clone()

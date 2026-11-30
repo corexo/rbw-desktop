@@ -1,82 +1,48 @@
-//! Request a fresh verification code only for the chosen account and item.
+//! Fresh verification codes for a result in the combined account search.
 use std::time::SystemTime;
 
-use gpui::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Styled as _, Subscription, Task, Window, div, px,
-};
-use rbw_desktop_core::{
-    Account, Backend, Error, ItemId, LockState, Result, Secret, VerificationCode,
-};
+use gpui::{Context, IntoElement, Task, Window};
+use rbw_desktop_core::{Account, Backend, Error, ItemId, Result, Secret, VerificationCode};
 use rbw_desktop_ui::{ButtonStyle, IconName, button};
 
 use super::{
     CopyCode, VaultView,
     search_index::{SearchIndex, SearchRow},
 };
-use crate::accounts::{Accounts, same_unlocked_profile, with_unlocked_profile};
-use crate::reprompt::{Reprompt, Unavailable, Unlocked};
+use crate::accounts::{Accounts, Request, read_from_unlocked_profile, same_unlocked_profile};
 use crate::{alerts, backend, clipboard, recent};
 
 #[derive(Default)]
-pub(super) enum CodeAction<P = Prompt> {
+pub(super) enum CodeAction {
     #[default]
     Idle,
-    Active {
+    Reading {
         owner: Account,
         item: ItemId,
-        stage: CodeStage<P>,
+        _task: Task<()>,
     },
 }
 
-pub(super) enum CodeStage<P> {
-    Reading { _task: Task<()> },
-    Asking(P),
-}
-
-pub(super) struct Prompt {
-    label: String,
-    view: Entity<Reprompt>,
-    _subscriptions: [Subscription; 2],
-}
-
-impl<P> CodeAction<P> {
-    fn prompt(&self) -> Option<&P> {
-        match self {
-            Self::Active {
-                stage: CodeStage::Asking(prompt),
-                ..
-            } => Some(prompt),
-            _ => None,
-        }
-    }
-
-    /// Keep a read or a password prompt through unrelated account changes. A
-    /// lock, sign-out or profile replacement drops the task and its callback.
-    pub(super) fn on_refresh(&mut self, accounts: &[Account]) -> (Self, bool) {
+impl CodeAction {
+    pub(super) fn on_refresh(&mut self, accounts: &[Account]) -> Self {
         let action = std::mem::take(self);
-        if matches!(&action, Self::Active { owner, .. } if same_unlocked_owner(owner, accounts)) {
-            (action, false)
+        if matches!(&action, Self::Reading { owner, .. } if same_unlocked_owner(owner, accounts)) {
+            action
         } else {
-            let closed_prompt = action.prompt().is_some();
-            (Self::Idle, closed_prompt)
+            Self::Idle
         }
     }
 
-    /// A failed summary request says nothing about whether the item exists.
-    /// Only a successful refresh of its own vault can invalidate the target.
-    pub(super) fn validate(&mut self, index: &SearchIndex) -> bool {
-        if let Self::Active { owner, item, .. } = self
+    /// A temporary listing failure cannot establish that the item disappeared.
+    pub(super) fn validate(&mut self, index: &SearchIndex) {
+        if let Self::Reading { owner, item, .. } = self
             && !index.failed.contains(&owner.id)
             && !index.rows.iter().any(|row| {
                 row.account == owner.id && row.item.summary.id == *item && row.item.summary.has_code
             })
         {
-            let closed_prompt = self.prompt().is_some();
             *self = Self::Idle;
-            return closed_prompt;
         }
-        false
     }
 }
 
@@ -87,9 +53,16 @@ fn same_unlocked_owner(owner: &Account, accounts: &[Account]) -> bool {
 }
 
 fn read_code(backend: &dyn Backend, owner: &Account, item: &ItemId) -> Result<VerificationCode> {
-    with_unlocked_profile(backend, owner, |profile| {
+    read_from_unlocked_profile(backend, owner, |profile| {
         backend.verification_code(profile, item)
     })
+}
+
+/// The CLI cannot bind an item-password submission to a previously observed
+/// profile in a single request. Protected items use the owning vault's flow.
+fn confirm_in_vault(owner: Account, row: &SearchRow, accounts: &[Account]) -> Option<Request> {
+    (row.account == owner.id && same_unlocked_owner(&owner, accounts))
+        .then(|| Request::ConfirmCode(owner, row.item.summary.id.clone()))
 }
 
 /// A slow backend reply can cross the boundary between two TOTP periods.
@@ -99,29 +72,26 @@ fn current_code(code: VerificationCode, now: SystemTime) -> Option<Secret> {
 
 pub(super) fn copy_button(
     row: &SearchRow,
-    account: &str,
+    owner: &Account,
+    account_label: &str,
     position: usize,
     cx: &mut Context<VaultView>,
 ) -> impl IntoElement + use<> {
     let target = row.clone();
+    let owner = owner.clone();
     button(("copy-search-code", position))
         .style(ButtonStyle::Flat)
         .icon(IconName::Clock)
         .accessibility_label(format!(
-            "Copy verification code for {} · {account}",
+            "Copy verification code for {} · {account_label}",
             row.item.summary.name
         ))
         .on_click(cx.listener(move |view, _, window, cx| {
-            view.copy_across_code(target.clone(), window, cx);
+            view.fetch_across_code(target.clone(), owner.clone(), false, window, cx);
         }))
 }
 
 impl VaultView {
-    pub(super) fn code_prompt(&self) -> Option<&Entity<Reprompt>> {
-        Some(&self.across.as_ref()?.action.prompt()?.view)
-    }
-
-    /// Replacing the action drops both the in-flight delivery and any unlock prompt.
     pub(crate) fn cancel_across_code(&mut self) {
         if let Some(across) = &mut self.across {
             across.action = CodeAction::default();
@@ -134,35 +104,18 @@ impl VaultView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .across
-            .as_ref()
-            .is_some_and(|a| a.action.prompt().is_some())
-        {
-            return;
-        }
         if let Some(row) = self
             .selected_across_row()
             .filter(|row| row.item.summary.has_code)
             .cloned()
+            && let Some(owner) = self
+                .accounts
+                .iter()
+                .find(|owner| owner.id == row.account)
+                .cloned()
         {
-            self.copy_across_code(row, window, cx);
+            self.fetch_across_code(row, owner, false, window, cx);
         }
-    }
-
-    fn copy_across_code(&mut self, row: SearchRow, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locking {
-            return;
-        }
-        let Some(owner) = Accounts::global(cx)
-            .read(cx)
-            .get(&row.account)
-            .filter(|owner| owner.state == LockState::Unlocked)
-            .cloned()
-        else {
-            return;
-        };
-        self.fetch_across_code(row, owner, false, window, cx);
     }
 
     fn fetch_across_code(
@@ -173,7 +126,12 @@ impl VaultView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locking || !same_unlocked_owner(&owner, Accounts::global(cx).read(cx).list()) {
+        if self.locking {
+            return;
+        }
+        if !same_unlocked_owner(&owner, Accounts::global(cx).read(cx).list()) {
+            crate::accounts::refresh(cx);
+            alerts::toast("The account changed. Search again.", window, cx);
             return;
         }
         let Some(across) = &mut self.across else {
@@ -212,101 +170,28 @@ impl VaultView {
                         alerts::toast("This login has no verification code.", window, cx)
                     }
                     Err(Error::RepromptRequired) => {
-                        this.ask_for_code(row, expected_owner, window, cx)
+                        if let Some(request) = confirm_in_vault(
+                            expected_owner,
+                            &row,
+                            Accounts::global(cx).read(cx).list(),
+                        ) {
+                            cx.emit(request);
+                        }
+                    }
+                    Err(error @ (Error::Locked | Error::NotSignedIn | Error::AccountNotFound)) => {
+                        crate::accounts::refresh(cx);
+                        alerts::toast(backend::describe(&error), window, cx);
                     }
                     Err(error) => alerts::toast(backend::describe(&error), window, cx),
                 }
             },
         );
-        across.action = CodeAction::Active {
+        across.action = CodeAction::Reading {
             owner,
             item,
-            stage: CodeStage::Reading { _task: task },
+            _task: task,
         };
         cx.notify();
-    }
-
-    fn ask_for_code(
-        &mut self,
-        row: SearchRow,
-        account: Account,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let label = format!(
-            "{} · {}",
-            row.item.summary.name,
-            super::across::account_label(&account, &self.accounts)
-        );
-        let prompt = cx.new(|cx| {
-            Reprompt::for_profile(account.clone(), row.item.summary.id.clone(), window, cx)
-        });
-        let item = row.item.summary.id.clone();
-        let expected_owner = account.clone();
-        let subscription =
-            cx.subscribe_in(&prompt, window, move |this, _, _: &Unlocked, window, cx| {
-                this.cancel_across_code();
-                this.find(&super::Find, window, cx);
-                this.fetch_across_code(row.clone(), expected_owner.clone(), false, window, cx);
-            });
-        let unavailable =
-            cx.subscribe_in(&prompt, window, |this, _, _: &Unavailable, window, cx| {
-                this.cancel_across_code();
-                this.find(&super::Find, window, cx);
-                crate::accounts::refresh(cx);
-                cx.notify();
-            });
-        prompt.update(cx, |view, cx| view.focus(window, cx));
-        if let Some(across) = &mut self.across {
-            across.action = CodeAction::Active {
-                owner: account.clone(),
-                item,
-                stage: CodeStage::Asking(Prompt {
-                    label,
-                    view: prompt,
-                    _subscriptions: [subscription, unavailable],
-                }),
-            };
-        }
-        cx.notify();
-    }
-
-    pub(super) fn render_code_prompt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let asking = self.across.as_ref()?.action.prompt()?;
-        let cancel = cx.listener(|this, _, window, cx| {
-            this.cancel_across_code();
-            this.find(&super::Find, window, cx);
-            cx.notify();
-        });
-        Some(
-            div()
-                .key_context("AccountCode")
-                .on_action(cx.listener(|this, _: &super::ClearSearch, window, cx| {
-                    this.cancel_across_code();
-                    this.find(&super::Find, window, cx);
-                    cx.notify();
-                }))
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(300.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(asking.label.clone())
-                        .child(asking.view.clone())
-                        .child(
-                            button("cancel-search-code")
-                                .label("Cancel")
-                                .on_click(cancel),
-                        ),
-                )
-                .into_any_element(),
-        )
     }
 }
 
@@ -314,10 +199,10 @@ impl VaultView {
 mod tests {
     use super::*;
     use crate::vault::search_index;
-    use rbw_desktop_core::{FakeBackend, ItemContent, Operation};
+    use rbw_desktop_core::{FakeBackend, ItemContent, LockState, Operation};
 
     #[test]
-    fn refresh_keeps_prompt_only_for_the_same_unlocked_identity() {
+    fn refresh_keeps_a_read_only_for_the_same_unlocked_identity() {
         let backend = FakeBackend::new();
         let mut accounts = backend.accounts().unwrap();
         accounts[0].state = LockState::Unlocked;
@@ -348,31 +233,21 @@ mod tests {
         let owner = backend.account(&row.account).unwrap();
         let other = accounts.iter_mut().find(|a| a.id != owner.id).unwrap();
         other.state = LockState::Locked;
-        let mut initial: CodeAction = CodeAction::Active {
+        let mut initial = CodeAction::Reading {
             owner: owner.clone(),
             item: row.item.summary.id.clone(),
-            stage: CodeStage::Reading {
-                _task: Task::ready(()),
-            },
+            _task: Task::ready(()),
         };
-        let (mut first, focus) = initial.on_refresh(&accounts);
-        assert!(!focus);
+        let mut first = initial.on_refresh(&accounts);
         assert!(matches!(initial, CodeAction::Idle));
-        let (mut next, focus) = first.on_refresh(&accounts);
-        assert!(!focus);
+        let mut next = first.on_refresh(&accounts);
         next.validate(&SearchIndex {
             rows: vec![],
             failed: vec![owner.id.clone()],
         });
-        assert!(matches!(
-            next,
-            CodeAction::Active {
-                stage: CodeStage::Reading { .. },
-                ..
-            }
-        ));
+        assert!(matches!(next, CodeAction::Reading { .. }));
         next.validate(&index);
-        assert!(matches!(next, CodeAction::Active { .. }));
+        assert!(matches!(next, CodeAction::Reading { .. }));
         assert!(read_code(&backend, &owner, &row.item.summary.id).is_ok());
 
         // A successful read of the owner's vault that omits the item is definitive.
@@ -381,62 +256,25 @@ mod tests {
     }
 
     #[test]
-    fn typed_prompt_survives_temporary_list_failure_but_closes_on_owner_lock() {
+    fn successful_code_read_is_discarded_if_owner_locks_before_delivery() {
         let backend = FakeBackend::new();
         for account in backend.accounts().unwrap() {
             backend.unlock_now(&account.id);
         }
-        let mut accounts = backend.accounts().unwrap();
+        let accounts = backend.accounts().unwrap();
         let index = search_index::load(&backend, &accounts);
         let row = index
             .rows
             .iter()
-            .find(|row| row.item.summary.has_code && row.item.summary.reprompt)
+            .find(|row| row.item.summary.has_code && !row.item.summary.reprompt)
             .unwrap();
         let owner = backend.account(&row.account).unwrap();
-        // Substitute a prompt payload for GPUI's password field. Keeping it
-        // intact across refreshes is what preserves the user's typing and focus.
-        let mut action = CodeAction::Active {
-            owner: owner.clone(),
-            item: row.item.summary.id.clone(),
-            stage: CodeStage::Asking(vec!["input state"]),
-        };
-        let (mut refreshed, focus) = action.on_refresh(&accounts);
-        assert!(!focus);
-        refreshed.validate(&SearchIndex {
-            rows: vec![],
-            failed: vec![owner.id.clone()],
+        let result = read_from_unlocked_profile(&backend, &owner, |id| {
+            let code = backend.verification_code(id, &row.item.summary.id)?;
+            backend.lock(id)?;
+            Ok(code)
         });
-        assert_eq!(refreshed.prompt().unwrap().as_slice(), ["input state"]);
-        refreshed.validate(&index);
-        assert!(refreshed.prompt().is_some());
-        accounts
-            .iter_mut()
-            .find(|a| a.id == owner.id)
-            .unwrap()
-            .state = LockState::Locked;
-        assert!(matches!(
-            refreshed.on_refresh(&accounts),
-            (CodeAction::Idle, true)
-        ));
-        assert!(matches!(refreshed, CodeAction::Idle));
-    }
-
-    #[test]
-    fn auto_closing_a_missing_items_prompt_returns_focus_once() {
-        let backend = FakeBackend::new();
-        let owner = backend.accounts().unwrap().remove(0);
-        let mut action = CodeAction::Active {
-            owner: owner.clone(),
-            item: ItemId("removed".into()),
-            stage: CodeStage::Asking("typed input"),
-        };
-        assert!(!action.validate(&SearchIndex {
-            rows: vec![],
-            failed: vec![owner.id]
-        }));
-        assert!(action.validate(&SearchIndex::default()));
-        assert!(!action.validate(&SearchIndex::default()));
+        assert!(matches!(result, Err(Error::Locked)));
     }
 
     #[test]
@@ -445,7 +283,7 @@ mod tests {
         let id = backend.accounts().unwrap().remove(0).id;
         backend.unlock_now(&id);
         let owner = backend.account(&id).unwrap();
-        let reply: Result<()> = with_unlocked_profile(&backend, &owner, |profile| {
+        let reply: Result<()> = read_from_unlocked_profile(&backend, &owner, |profile| {
             backend.sign_out_now(profile);
             Err(Error::RepromptRequired)
         });
@@ -552,6 +390,18 @@ mod tests {
             ),
             Err(Error::RepromptRequired)
         ));
+        let owner = backend.account(&target.account).unwrap();
+        let mut current = backend.accounts().unwrap();
+        assert_eq!(
+            confirm_in_vault(owner.clone(), target, &current),
+            Some(Request::ConfirmCode(
+                owner.clone(),
+                target.item.summary.id.clone()
+            ))
+        );
+        current.iter_mut().find(|a| a.id == owner.id).unwrap().email =
+            Some("different@example.invalid".into());
+        assert_eq!(confirm_in_vault(owner, target, &current), None);
         backend
             .unlock_item(
                 &target.account,
