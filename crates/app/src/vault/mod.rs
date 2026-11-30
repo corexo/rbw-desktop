@@ -271,6 +271,15 @@ fn visible(
     visible
 }
 
+/// The position to reveal in the filtered list for this snapshot.
+fn visible_position(items: &[Indexed], visible: &[usize], selected: &ItemId) -> Option<usize> {
+    visible.iter().position(|&i| {
+        items
+            .get(i)
+            .is_some_and(|item| item.summary.id == *selected)
+    })
+}
+
 /// Puts the list's items, given as indices into `items`, in `order`.
 /// `items` are sorted by name already, and ties keep that order.
 fn sort(visible: &mut [usize], items: &[Indexed], order: SortOrder, recent: &[ItemId]) {
@@ -720,10 +729,6 @@ impl VaultView {
     /// items are known, the selection stays as it is, such as an item
     /// shown from the menu bar panel as the vault opens.
     fn refilter(&mut self, cx: &mut Context<Self>) {
-        if self.across.is_some() {
-            self.filter_across(cx);
-            return;
-        }
         let query = self.query(cx);
         let order = Prefs::global(cx).read(cx).get().sort;
         self.sorted_by = order;
@@ -737,6 +742,12 @@ impl VaultView {
         self.prefetched = 0..0;
         self.highlight_jumps = true;
         self.locate_selected();
+        // These indices belong to the new local snapshot even while the combined
+        // search is open. Leave its independent selection and the hidden detail alone.
+        if self.across.is_some() {
+            cx.notify();
+            return;
+        }
         match self.selected_index {
             Some(index) => {
                 self.list_scroll
@@ -884,7 +895,7 @@ impl VaultView {
         self.selected_index = self
             .selected
             .as_ref()
-            .and_then(|selected| self.visible_items().position(|item| &item.id == selected));
+            .and_then(|selected| visible_position(self.items.ready()?, &self.visible, selected));
     }
 
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
@@ -1396,7 +1407,7 @@ impl Render for VaultView {
 mod tests {
     use super::*;
 
-    fn item(name: &str, kind: ItemKind) -> ItemSummary {
+    pub(super) fn item(name: &str, kind: ItemKind) -> ItemSummary {
         ItemSummary {
             id: ItemId(name.to_lowercase()),
             kind,
@@ -1411,6 +1422,30 @@ mod tests {
             editable: true,
             modified: None,
         }
+    }
+
+    #[test]
+    fn revealing_a_surviving_item_uses_the_refreshed_local_rows() {
+        let survivor = item("Zulu", ItemKind::Login);
+        let mut items = index(vec![item("Alpha", ItemKind::Login), survivor.clone()]);
+        let rows = |items: &[Indexed]| {
+            visible(
+                items,
+                &Filter::All,
+                Only::default(),
+                "zulu",
+                SortOrder::Name,
+                &[],
+            )
+        };
+        let previous = rows(&items);
+        assert_eq!(previous, [1]);
+        items.remove(0);
+        // A combined-search result may be opened as the local reload completes.
+        assert_eq!(visible_position(&items, &previous, &survivor.id), None);
+        let refreshed = rows(&items);
+        assert_eq!(refreshed, [0]);
+        assert_eq!(visible_position(&items, &refreshed, &survivor.id), Some(0));
     }
 
     #[test]
