@@ -112,6 +112,7 @@ impl VaultView {
 
     /// Shows the item, with the keyboard in its master password prompt.
     pub(super) fn ask_password_for(&mut self, id: ItemId, cx: &mut Context<Self>) {
+        self.leave_across(cx);
         self.select_by(Some(id), true, cx);
     }
 

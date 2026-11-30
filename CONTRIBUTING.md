@@ -53,6 +53,7 @@ the code follows and the GPUI pitfalls we have already hit.
 cargo fmt
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace
+cargo test --locked -p rbw-desktop --features headless-tests  # in-memory windows and fake vaults
 tools/check-macos -- -D warnings   # on Linux: type-checks and lints the macOS code
 ```
 

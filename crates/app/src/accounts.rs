@@ -10,7 +10,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Global, ParentElement as _,
     Task, Window,
 };
-use rbw_desktop_core::{Account, AccountId, Error, LockState};
+use rbw_desktop_core::{Account, AccountId, Error, ItemId, LockState, Server};
 use rbw_desktop_ui::{
     Confirmation, IconName, Opening, Popover, avatar, menu_item, menu_separator, popover,
 };
@@ -304,6 +304,7 @@ pub fn signing_out(id: &AccountId, cx: &App) -> bool {
 pub enum Request {
     /// Show this account, in whatever state it is.
     Show(AccountId),
+    OpenItem(AccountId, ItemId),
     AddAccount,
     /// Ask, then sign out of this account and remove it from this computer.
     SignOut(AccountId),
@@ -314,6 +315,26 @@ pub enum Request {
     SignedIn(AccountId),
     /// The person locked this account in the window.
     Locked(AccountId),
+}
+
+/// How people know the server: its host name.
+pub(crate) fn server_name(server: &Server) -> String {
+    match server {
+        Server::BitwardenCom => "bitwarden.com".to_string(),
+        Server::BitwardenEu => "bitwarden.eu".to_string(),
+        Server::SelfHosted(address) => {
+            let parsed = if address.contains("://") {
+                url::Url::parse(address)
+            } else {
+                url::Url::parse(&format!("https://{address}"))
+            };
+            parsed
+                .ok()
+                .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+                .map(|url| url[url::Position::BeforeHost..url::Position::AfterPort].to_owned())
+                .unwrap_or_else(|| "Self-hosted server".into())
+        }
+    }
 }
 
 pub fn name(account: &Account) -> String {

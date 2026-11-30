@@ -6,12 +6,13 @@ use gpui::{
     AnyElement, App, Context, ElementId, Entity, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Window, div, px, relative,
 };
-use rbw_desktop_core::{Account, LockState, Server};
+use rbw_desktop_core::{Account, LockState};
 use rbw_desktop_ui::{
     ActiveTheme as _, ButtonStyle, IconName, avatar, button, card, setting_row, switch,
 };
 
 use super::store::Store;
+use crate::accounts::server_name;
 use crate::accounts::{self, Accounts};
 use crate::alerts;
 use crate::backend;
@@ -121,18 +122,6 @@ impl AccountsPage {
     }
 }
 
-/// How people know the server: its host name.
-fn server_name(server: &Server) -> String {
-    match server {
-        Server::BitwardenCom => "bitwarden.com".to_string(),
-        Server::BitwardenEu => "bitwarden.eu".to_string(),
-        Server::SelfHosted(url) => {
-            let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-            rest.split('/').next().unwrap_or(rest).to_string()
-        }
-    }
-}
-
 fn add_account(cx: &mut App) {
     window::with_main_window(cx, |main, window, cx| main.add_account(window, cx));
 }
@@ -159,6 +148,23 @@ impl Render for AccountsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbw_desktop_core::Server;
+
+    #[test]
+    fn self_hosted_labels_only_show_the_host_and_port() {
+        for (address, label) in [
+            (
+                "https://sample-user:sample-value@vault.example:8443/path?q=sample#part",
+                "vault.example:8443",
+            ),
+            ("https://vault.example?query=sample", "vault.example"),
+            ("https://[::1]:8080#sample", "[::1]:8080"),
+            ("vault.example:8443/path", "vault.example:8443"),
+            ("invalid address", "Self-hosted server"),
+        ] {
+            assert_eq!(server_name(&Server::SelfHosted(address.into())), label);
+        }
+    }
 
     #[test]
     fn servers_by_their_host() {

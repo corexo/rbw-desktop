@@ -1,0 +1,392 @@
+//! Search across unlocked accounts. Choosing a result opens its owning vault.
+use gpui::{
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, ScrollStrategy,
+    Styled as _, Task, UniformListScrollHandle, Window, div, px, uniform_list,
+};
+use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
+use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
+
+use super::{VaultView, search_index};
+use crate::accounts::{self, Accounts};
+use crate::backend;
+
+#[derive(Clone, Default)]
+enum Selection {
+    #[default]
+    First,
+    Item(AccountId, ItemId),
+    Cleared,
+}
+
+pub(super) struct Across {
+    index: Option<search_index::SearchIndex>,
+    visible: Vec<usize>,
+    selected: Option<usize>,
+    /// The selection to restore after a refresh, including a refresh superseding another.
+    restore: Selection,
+    scroll: UniformListScrollHandle,
+    /// Dropping the old task cancels delivery when the account snapshot changes.
+    _load: Task<()>,
+}
+
+impl Across {
+    fn loading(restore: Selection, load: Task<()>) -> Self {
+        Self {
+            index: None,
+            visible: Vec::new(),
+            selected: None,
+            restore,
+            scroll: UniformListScrollHandle::new(),
+            _load: load,
+        }
+    }
+
+    fn selected_row(&self) -> Option<&search_index::SearchRow> {
+        self.index
+            .as_ref()?
+            .rows
+            .get(*self.visible.get(self.selected?)?)
+    }
+
+    fn selection_to_restore(&self) -> Selection {
+        self.selected_row()
+            .map(|row| Selection::Item(row.account.clone(), row.item.summary.id.clone()))
+            .unwrap_or_else(|| self.restore.clone())
+    }
+
+    fn filter(&mut self, query: &str) {
+        let Some(index) = &self.index else { return };
+        self.visible = index
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.item.matches(query).then_some(i))
+            .collect();
+        self.selected = match &self.restore {
+            Selection::Item(owner, id) => self.visible.iter().position(|&i| {
+                let row = &index.rows[i];
+                &row.account == owner && &row.item.summary.id == id
+            }),
+            Selection::First => (!self.visible.is_empty()).then_some(0),
+            Selection::Cleared => None,
+        };
+        if let Some(selected) = self.selected {
+            self.scroll
+                .scroll_to_item(selected, ScrollStrategy::Nearest);
+        } else if matches!(self.restore, Selection::Item(..)) {
+            self.restore = Selection::Cleared;
+        }
+    }
+}
+
+impl VaultView {
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn open_test_result(
+        &mut self,
+        owner: &AccountId,
+        item: &ItemId,
+        cx: &mut Context<Self>,
+    ) {
+        let across = self.across.as_mut().unwrap();
+        let index = across.index.as_ref().unwrap();
+        across.selected = Some(
+            across
+                .visible
+                .iter()
+                .position(|&i| {
+                    let row = &index.rows[i];
+                    row.account == *owner && row.item.summary.id == *item
+                })
+                .unwrap(),
+        );
+        self.open_selected_across(cx);
+    }
+
+    pub(crate) fn load_across(&mut self, cx: &mut Context<Self>) {
+        let restore = self
+            .across
+            .as_ref()
+            .map(Across::selection_to_restore)
+            .unwrap_or_default();
+        // A pending local item action must not open an editor or reprompt here.
+        self.menu_task = Task::ready(());
+        self.select(None, cx);
+        let accounts = self.accounts.clone();
+        let load = backend::request(
+            cx,
+            move |backend| Ok(search_index::load(backend, &accounts)),
+            |this, result, cx| {
+                let query = this.query(cx);
+                if let Some(across) = &mut this.across {
+                    across.index = result.ok();
+                    across.filter(&query);
+                    cx.notify();
+                }
+            },
+        );
+        self.across = Some(Across::loading(restore, load));
+        cx.notify();
+    }
+
+    pub(super) fn filter_across(&mut self, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        if let Some(across) = &mut self.across {
+            // A new query starts at its first match, even if a refresh is pending.
+            across.restore = Selection::First;
+            across.filter(&query);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn leave_across(&mut self, cx: &mut Context<Self>) {
+        if self.across.take().is_some() {
+            self.refilter(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn step_across(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(across) = &mut self.across
+            && let Some(last) = across.visible.len().checked_sub(1)
+        {
+            let selected = match (across.selected, forward) {
+                (Some(i), true) => (i + 1).min(last),
+                (Some(i), false) => i.saturating_sub(1),
+                (None, true) => 0,
+                (None, false) => last,
+            };
+            across.selected = Some(selected);
+            across
+                .scroll
+                .scroll_to_item(selected, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn open_selected_across(&mut self, cx: &mut Context<Self>) {
+        if let Some(row) = self.across.as_ref().and_then(Across::selected_row) {
+            self.open_across(row, cx);
+        }
+    }
+
+    fn open_across(&self, row: &search_index::SearchRow, cx: &mut Context<Self>) {
+        if let Some(request) = row.open_request(Accounts::global(cx).read(cx).list()) {
+            cx.emit(request);
+        }
+    }
+
+    pub(super) fn render_across(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (height, fill, secondary) = (
+            theme.metrics.toolbar_height,
+            theme.colors.list,
+            theme.colors.text_secondary,
+        );
+        let toolbar = chrome::drag_region(
+            "all-accounts-toolbar",
+            div()
+                .h(height)
+                .flex_none()
+                .flex()
+                .items_center()
+                .px(px(12.))
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().child(search_field(&self.search)))
+                .children(chrome::window_buttons(chrome::Side::End, window, cx)),
+            window,
+            cx,
+        );
+        let across = self.across.as_ref().expect("rendering all accounts");
+        let account_status = self
+            .accounts
+            .iter()
+            .map(|account| {
+                let label = account_label(account, &self.accounts);
+                match account.state {
+                    LockState::Locked => format!("{label} (locked)"),
+                    LockState::SignedOut => format!("{label} (signed out)"),
+                    LockState::Unlocked
+                        if across
+                            .index
+                            .as_ref()
+                            .is_some_and(|index| index.failed.contains(&account.id)) =>
+                    {
+                        format!("{label} (unavailable)")
+                    }
+                    LockState::Unlocked => label,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let body = if across.index.is_none() {
+            div()
+                .p(px(12.))
+                .child("Loading accounts…")
+                .into_any_element()
+        } else if across.visible.is_empty() {
+            div().p(px(12.)).child("No Results").into_any_element()
+        } else {
+            uniform_list(
+                "all-accounts-results",
+                across.visible.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    let Some(across) = &this.across else {
+                        return Vec::new();
+                    };
+                    let Some(index) = &across.index else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|pos| {
+                            let row = index.rows.get(*across.visible.get(pos)?)?;
+                            let account = this
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == row.account && a.state == LockState::Unlocked)?;
+                            let name = account_label(account, &this.accounts);
+                            let item = &row.item.summary;
+                            let subtitle = item
+                                .subtitle
+                                .as_ref()
+                                .map_or_else(|| name.clone(), |user| format!("{name} · {user}"));
+                            let accessible = format!("{}, {subtitle}", item.name);
+                            let target = row.clone();
+                            let open =
+                                cx.listener(move |view, _, _, cx| view.open_across(&target, cx));
+                            Some(
+                                list_row(
+                                    ("all-accounts-result", pos),
+                                    item.name.clone(),
+                                    Some(subtitle.into()),
+                                    Some(pos) == across.selected,
+                                )
+                                .accessibility_label(accessible)
+                                .on_click(open),
+                            )
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&across.scroll)
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
+        };
+        div()
+            .key_context("AccountSearch")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(fill)
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .text_color(secondary)
+                    .child(account_status),
+            )
+            .child(body)
+            .into_any_element()
+    }
+}
+
+fn account_label(account: &Account, accounts: &[Account]) -> String {
+    let name = accounts::name(account);
+    let server = accounts::server_name(&account.server);
+    let ambiguous = accounts.iter().any(|other| {
+        other.id != account.id
+            && accounts::name(other) == name
+            && accounts::server_name(&other.server) == server
+    });
+    if ambiguous {
+        format!("{name} · {server} · {}", account.id)
+    } else {
+        format!("{name} · {server}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::Request;
+    use rbw_desktop_core::{Backend, FakeBackend, ItemKind};
+
+    #[test]
+    fn clearing_the_combined_query_restores_hidden_matches() {
+        let backend = FakeBackend::new();
+        let accounts = backend.accounts().unwrap();
+        for account in &accounts {
+            backend.unlock_now(&account.id);
+        }
+        let accounts = backend.accounts().unwrap();
+        let index = search_index::load(&backend, &accounts);
+        let full_count = index.rows.len();
+        let mut across = Across::loading(Selection::First, Task::ready(()));
+        across.index = Some(index);
+        across.filter("grafana");
+        assert_eq!(across.visible.len(), 1);
+        across.filter("");
+        assert_eq!(across.visible.len(), full_count);
+        assert!(full_count > 1);
+    }
+
+    #[test]
+    fn reloading_keeps_the_owner_of_a_selected_duplicate() {
+        let backend = FakeBackend::new();
+        for account in backend.accounts().unwrap() {
+            backend.unlock_now(&account.id);
+        }
+        let accounts = backend.accounts().unwrap();
+        let shared = super::super::tests::item("Shared", ItemKind::Login);
+        let row = |account: &Account| search_index::SearchRow {
+            account: account.id.clone(),
+            item: super::super::Indexed::new(shared.clone()),
+        };
+        let index = || search_index::SearchIndex {
+            rows: accounts.iter().map(row).collect(),
+            failed: vec![],
+        };
+        let mut before = Across::loading(Selection::First, Task::ready(()));
+        before.index = Some(index());
+        before.filter("shared");
+        before.selected = Some(1);
+
+        // A second reload can replace one that has not finished yet.
+        let pending = Across::loading(before.selection_to_restore(), Task::ready(()));
+        let mut after = Across::loading(pending.selection_to_restore(), Task::ready(()));
+        after.index = Some(index());
+        after.filter("shared");
+        assert_eq!(
+            after.selected_row().unwrap().open_request(&accounts),
+            Some(Request::OpenItem(accounts[1].id.clone(), shared.id.clone()))
+        );
+
+        // The selected owner locks. A surviving duplicate cannot take its place,
+        // even after another account update or when only unrelated items remain.
+        for remaining_name in ["Shared", "Different"] {
+            let mut next = Across::loading(after.selection_to_restore(), Task::ready(()));
+            let remaining = super::super::tests::item(remaining_name, ItemKind::Login);
+            next.index = Some(search_index::SearchIndex {
+                rows: vec![search_index::SearchRow {
+                    account: accounts[0].id.clone(),
+                    item: super::super::Indexed::new(remaining),
+                }],
+                failed: vec![],
+            });
+            next.filter("");
+            assert!(next.selected_row().is_none());
+            after = next;
+        }
+        let mut unlocked = Across::loading(after.selection_to_restore(), Task::ready(()));
+        unlocked.index = Some(index());
+        unlocked.filter("");
+        assert!(unlocked.selected_row().is_none());
+    }
+}

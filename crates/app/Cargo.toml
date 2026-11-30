@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [features]
+# Enables desktop interaction tests on GPUI’s in-memory platform.
+headless-tests = ["gpui/test-support"]
 # Prints how long each window takes to draw, for tools/perf.
 frame-stats = ["gpui/profiler"]
 
@@ -18,6 +20,7 @@ gpui.workspace = true
 # Decodes websites' icons, as GPUI does, to keep them small.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 log = "0.4"
+url = "2.5"
 rbw-desktop-core = { path = "../core" }
 rbw-desktop-ui = { path = "../ui" }
 
