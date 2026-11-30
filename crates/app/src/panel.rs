@@ -489,6 +489,11 @@ impl QuickPanel {
                 Ok((items, recent_ids, recent, icons))
             },
             move |this, result, cx| {
+                if !this.account.as_ref().is_some_and(|owner| {
+                    owner.id == for_cache && crate::accounts::is_unlocked_profile(owner, cx)
+                }) {
+                    return;
+                }
                 match result {
                     Ok((items, recent_ids, recent, icons)) => {
                         Icons::global(cx).update(cx, |known, cx| known.insert_cached(icons, cx));

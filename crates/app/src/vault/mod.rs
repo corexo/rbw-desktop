@@ -632,6 +632,10 @@ impl VaultView {
         crate::accounts::same_unlocked_profile(&self.account, account)
     }
 
+    pub(crate) fn owner_is_unlocked(&self, cx: &App) -> bool {
+        crate::accounts::is_unlocked_profile(&self.account, cx)
+    }
+
     fn account_id(&self) -> AccountId {
         self.account.id.clone()
     }
@@ -675,7 +679,7 @@ impl VaultView {
     /// exists. The first time, the icons of the first rows come with them.
     /// What a search looks through, what the vault holds and the icons to
     /// read ahead are worked out with them, off the main thread.
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         if self.across.is_some() {
             self.load_across(cx);
         }
@@ -709,6 +713,9 @@ impl VaultView {
                 })
             },
             |this, result, cx| {
+                if !this.owner_is_unlocked(cx) {
+                    return;
+                }
                 match result {
                     Ok(loaded) => {
                         if let Some(icons) = loaded.icons {

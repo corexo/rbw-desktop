@@ -223,6 +223,10 @@ impl Screen {
         }
     }
 
+    fn retired_vault(&self, cx: &App) -> bool {
+        matches!(self, Screen::Vault(view) if !view.read(cx).owner_is_unlocked(cx))
+    }
+
     /// Whether the screen is the one an account in `state` calls for.
     fn suits(&self, state: LockState) -> bool {
         matches!(
@@ -243,7 +247,7 @@ pub struct MainWindow {
     generation: usize,
     /// The screen being replaced, which fades out before the new one fades
     /// in.
-    leaving: Option<AnyView>,
+    leaving: Option<Screen>,
     alerts: Entity<Alerts>,
     /// Says when another rbw would lock the vault, once there is a backend
     /// to ask.
@@ -366,6 +370,14 @@ impl MainWindow {
                 }
             }
             backend::Load::Ready(_) => {
+                if self
+                    .leaving
+                    .as_ref()
+                    .is_some_and(|screen| screen.retired_vault(cx))
+                {
+                    self.leaving = None;
+                    cx.notify();
+                }
                 self.retrying = false;
                 if std::mem::take(&mut self.show_next) {
                     self.show_current(window, cx);
@@ -570,10 +582,10 @@ impl MainWindow {
         if let Screen::Vault(view) = &old {
             view.update(cx, |vault, _| vault.cancel_across_code());
         }
-        let replaced_profile = matches!((&old, &self.screen), (Screen::Vault(old), Screen::Vault(new)) if old.read(cx).account() == new.read(cx).account());
         self.leaving = match old {
-            Screen::Vault(_) if closes_vault || replaced_profile => None,
-            old => old.view(),
+            Screen::Loading | Screen::Unavailable(_) => None,
+            Screen::Vault(_) if closes_vault || old.retired_vault(cx) => None,
+            old => Some(old),
         };
         self.generation += 1;
         // Nothing of a vault stays behind it once it has gone.
@@ -694,7 +706,7 @@ impl Render for MainWindow {
             }
             screen => screen.view().map(|view| view.into_any_element()),
         };
-        let leaving = self.leaving.clone();
+        let leaving = self.leaving.as_ref().and_then(Screen::view);
         let content = div()
             .key_context(CONTEXT)
             // Screens hold the keyboard themselves; a click on an empty
@@ -1153,5 +1165,78 @@ mod tests {
         cx.update(|_, cx| assert_eq!(crate::clipboard::copy_count(cx), 0));
         cx.simulate_keystrokes("down");
         cx.update(|window, cx| assert!(window.is_action_available(&crate::vault::CopyCode, cx)));
+    }
+
+    #[test]
+    fn removing_the_active_owner_drops_its_transition_and_ignores_a_late_list() {
+        check_removed_owner(false);
+    }
+
+    #[test]
+    fn removing_an_outgoing_owner_stops_an_existing_transition() {
+        check_removed_owner(true);
+    }
+
+    fn check_removed_owner(already_switched: bool) {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        for account in fake.accounts().unwrap() {
+            fake.unlock_now(&account.id);
+        }
+        let accounts = fake.accounts().unwrap();
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(accounts[0].id.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        // A deliberate switch between two still-unlocked owners can animate.
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(accounts[1].id.clone(), window, cx);
+                assert!(main.leaving.is_some());
+                main.show_account(accounts[0].id.clone(), window, cx);
+                assert!(main.leaving.is_some());
+            })
+        });
+        cx.run_until_parked();
+        let old = cx.update(|_, cx| {
+            let Screen::Vault(old) = &main.read(cx).screen else {
+                panic!("expected first vault")
+            };
+            assert!(crate::vault_cache::get(&accounts[0].id, cx).is_some());
+            old.clone()
+        });
+        fake.set_latency_of(
+            rbw_desktop_core::Operation::Items,
+            Duration::from_millis(10),
+        );
+        cx.update(|window, cx| {
+            old.update(cx, |vault, cx| vault.reload(cx));
+            if already_switched {
+                main.update(cx, |main, cx| {
+                    // Select B while A is still valid, before the removal poll settles.
+                    main.choose(Some(accounts[1].id.clone()), cx);
+                    main.show_current(window, cx);
+                    assert!(main.leaving.is_some());
+                });
+            }
+            // Deliver the removal poll before the already queued list reply. The
+            // fake keeps its old list readable to reproduce a stale successful reply.
+            Accounts::global(cx).update(cx, |state, cx| {
+                state.deliver_test_snapshot(vec![accounts[1].clone()], cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let main = main.read(cx);
+            let Screen::Vault(current) = &main.screen else {
+                panic!("expected remaining vault")
+            };
+            assert_eq!(current.read(cx).account(), &accounts[1].id);
+            assert!(main.leaving.is_none());
+            assert!(crate::vault_cache::get(&accounts[0].id, cx).is_none());
+        });
     }
 }

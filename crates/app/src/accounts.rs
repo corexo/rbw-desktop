@@ -174,6 +174,12 @@ impl Accounts {
         }
     }
 
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn deliver_test_snapshot(&mut self, accounts: Vec<Account>, cx: &mut Context<Self>) {
+        self.settle(accounts, cx);
+        cx.emit(Refreshed);
+    }
+
     fn settle(&mut self, accounts: Vec<Account>, cx: &mut Context<Self>) {
         if self.list.ready() == Some(&accounts) {
             return;
@@ -322,6 +328,14 @@ pub(crate) fn same_unlocked_profile(expected: &Account, current: &Account) -> bo
         && current.state == LockState::Unlocked
         && current.email == expected.email
         && current.server == expected.server
+}
+
+/// A queued read can finish after the shared account poll retired its owner.
+pub(crate) fn is_unlocked_profile(expected: &Account, cx: &App) -> bool {
+    Accounts::global(cx)
+        .read(cx)
+        .get(&expected.id)
+        .is_some_and(|current| same_unlocked_profile(expected, current))
 }
 
 /// Only for reads: CLI profile lookups are separate requests. An owner
