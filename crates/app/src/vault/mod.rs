@@ -925,6 +925,12 @@ impl VaultView {
     /// Escape: empties the search, showing every item again with the
     /// selection kept; with nothing to clear, the list takes the keyboard.
     fn clear_search(&mut self, _: &ClearSearch, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        if self.autofill_active() {
+            self.leave_across(cx);
+            window.focus(&self.list_focus, cx);
+            return;
+        }
         if self.query(cx).is_empty() {
             self.leave_across(cx);
             window.focus(&self.list_focus, cx);
@@ -1066,6 +1072,8 @@ impl VaultView {
             return;
         }
         self.locking = true;
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        self.dismiss_autofill(cx);
         let account = self.account_id();
         let locked = account.clone();
         self.lock_task = backend::request(

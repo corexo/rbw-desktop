@@ -116,6 +116,13 @@ impl VaultView {
     }
 
     #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    pub(super) fn autofill_active(&self) -> bool {
+        self.across
+            .as_ref()
+            .is_some_and(|across| across.autofill.is_some())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
     pub(crate) fn dismiss_autofill(&mut self, cx: &mut Context<Self>) {
         if let Some(expires) = self.across.as_ref().and_then(|across| across.autofill) {
             autofill::cancel(expires, cx);
