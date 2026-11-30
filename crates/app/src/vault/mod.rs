@@ -448,6 +448,11 @@ impl VaultView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        cx.on_release(|this, cx| {
+            this.discard_across(cx);
+        })
+        .detach();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         cx.subscribe_in(
             &search,
@@ -809,7 +814,7 @@ impl VaultView {
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        if self.across.take().is_some() || self.filter != filter {
+        if self.discard_across(cx) || self.filter != filter {
             self.filter = filter;
             self.refilter(cx);
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -1019,7 +1024,7 @@ impl VaultView {
     /// sidebar and the list's menu showed, and whether the items have
     /// arrived yet or not.
     pub(crate) fn reveal(&mut self, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
-        self.across = None;
+        self.discard_across(cx);
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.filter = Filter::All;

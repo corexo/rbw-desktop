@@ -541,6 +541,13 @@ impl MainWindow {
         }
     }
 
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    pub fn clear_autofill(&mut self, expires: std::time::Instant, cx: &mut Context<Self>) {
+        if let Screen::Vault(view) = &self.screen {
+            view.update(cx, |vault, cx| vault.clear_autofill(expires, cx));
+        }
+    }
+
     /// Shows this account, in whatever state it is.
     pub fn show_account(&mut self, id: AccountId, window: &mut Window, cx: &mut Context<Self>) {
         self.choose(Some(id), cx);
@@ -591,6 +598,10 @@ impl MainWindow {
             screen,
             Screen::Lock(_) | Screen::SignIn(_) | Screen::Unavailable(_)
         );
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        if let Screen::Vault(vault) = &self.screen {
+            vault.update(cx, |vault, cx| vault.dismiss_autofill(cx));
+        }
         let old = std::mem::replace(&mut self.screen, screen);
         self.leaving = match old {
             Screen::Vault(_) if closes_vault => None,

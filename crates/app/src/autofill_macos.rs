@@ -1,6 +1,9 @@
 //! An explicitly requested write to a verified macOS accessibility field.
 use std::ffi::c_void;
 use std::ptr;
+use std::time::{Duration, Instant};
+
+use super::Destination;
 
 use core_foundation::base::{CFType, CFTypeID, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -12,7 +15,7 @@ type AxRef = CFTypeRef;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateApplication(pid: i32) -> AxRef;
     fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXUIElementGetPid(element: AxRef, pid: *mut i32) -> i32;
@@ -31,6 +34,7 @@ pub enum TargetError {
     Permission,
     Unsupported,
     Changed,
+    Expired,
     Failed,
 }
 
@@ -40,6 +44,7 @@ impl TargetError {
             Self::Permission => "Autofill needs macOS Accessibility permission.",
             Self::Unsupported => "Focus a supported native password field to use Autofill.",
             Self::Changed => "Autofill cancelled because the target changed.",
+            Self::Expired => "Autofill expired. Start again in the target application.",
             Self::Failed => "The application did not accept the password.",
         }
     }
@@ -50,6 +55,7 @@ struct Focus<E> {
     process: RunningTarget,
     window: E,
     field: E,
+    peer: String,
 }
 
 #[derive(PartialEq, Eq)]
@@ -63,10 +69,11 @@ pub struct NativeTarget(Focus<CFType>);
 impl NativeTarget {
     pub fn capture() -> Result<Self, TargetError> {
         // This preflight only queries the grant and never opens Settings.
-        if !unsafe { AXIsProcessTrusted() } {
+        if unsafe { AXIsProcessTrusted() } == 0 {
             return Err(TargetError::Permission);
         }
 
+        let budget = Instant::now() + Duration::from_secs(2);
         let process = running_target().ok_or(TargetError::Unsupported)?;
         let pid = process.pid;
         let app =
@@ -74,21 +81,28 @@ impl NativeTarget {
         set_timeout(&app).ok_or(TargetError::Unsupported)?;
         let window = element(&app, "AXFocusedWindow").ok_or(TargetError::Unsupported)?;
         let field = element(&app, "AXFocusedUIElement").ok_or(TargetError::Unsupported)?;
-        if !is_target(pid, &window, &field) || running_target().as_ref() != Some(&process) {
+        let peer = window_peer(&window).ok_or(TargetError::Unsupported)?;
+        if !is_target(pid, &window, &field, budget)
+            || Instant::now() >= budget
+            || running_target().as_ref() != Some(&process)
+        {
             return Err(TargetError::Unsupported);
         }
         Ok(Self(Focus {
             process,
             window,
             field,
+            peer,
         }))
     }
 
-    pub fn app_name(&self) -> &'static str {
-        "Screen Sharing"
+    pub fn label(&self) -> String {
+        format!("Screen Sharing · {}", self.0.peer)
     }
+}
 
-    pub fn validate(&self) -> Result<(), TargetError> {
+impl Destination for NativeTarget {
+    fn validate(&self) -> Result<(), TargetError> {
         let fresh = Self::capture().map_err(|error| match error {
             TargetError::Permission => error,
             _ => TargetError::Changed,
@@ -96,10 +110,12 @@ impl NativeTarget {
         validate_focus(&self.0, &fresh.0)
     }
 
-    pub fn fill(&self, value: &str) -> Result<(), TargetError> {
-        self.validate()?;
+    fn write_verified(&self, value: &str, expires: Instant) -> Result<(), TargetError> {
         let attribute = CFString::new("AXValue");
         let value = CFString::new(value);
+        if Instant::now() >= expires {
+            return Err(TargetError::Expired);
+        }
         let status = unsafe {
             AXUIElementSetAttributeValue(
                 self.0.field.as_CFTypeRef(),
@@ -171,7 +187,47 @@ fn element(parent: &CFType, name: &str) -> Option<CFType> {
 
 fn set_timeout(element: &CFType) -> Option<()> {
     // Limit each request to an application that may be unresponsive.
-    (unsafe { AXUIElementSetMessagingTimeout(element.as_CFTypeRef(), 0.3) } == 0).then_some(())
+    (unsafe { AXUIElementSetMessagingTimeout(element.as_CFTypeRef(), 0.15) } == 0).then_some(())
+}
+
+fn bounded_string(element: &CFType, name: &str, max_chars: isize) -> Option<String> {
+    let value = attribute(element, name)?.downcast::<CFString>()?;
+    (value.char_len() <= max_chars).then(|| value.to_string())
+}
+
+fn window_peer(window: &CFType) -> Option<String> {
+    let document = bounded_string(window, "AXDocument", 270)?;
+    let title = bounded_string(window, "AXTitle", 512)?;
+    visible_peer(&document, &title)
+}
+
+fn visible_peer(document: &str, title: &str) -> Option<String> {
+    // The sealed native app must report a document URL and show the same
+    // host in its window title. Missing or generic connection context is
+    // not enough, as the same field might be reused for a different host.
+    let authority = document.strip_prefix("vnc://")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok().filter(|&p| p > 0)?),
+        None => (authority, 5900),
+    };
+    if host.len() > 253
+        || !host.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            bytes.len() <= 63
+                && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || !title
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_'))
+            .any(|token| token.eq_ignore_ascii_case(host))
+    {
+        return None;
+    }
+    Some(format!("{}:{port}", host.to_ascii_lowercase()))
 }
 
 fn attribute_is(element: &CFType, name: &str, expected: &str) -> bool {
@@ -191,7 +247,7 @@ fn belongs_to(element: &CFType, expected: i32) -> bool {
     (unsafe { AXUIElementGetPid(element.as_CFTypeRef(), &mut pid) }) == 0 && pid == expected
 }
 
-fn is_target(pid: i32, window: &CFType, field: &CFType) -> bool {
+fn is_target(pid: i32, window: &CFType, field: &CFType, budget: Instant) -> bool {
     let name = CFString::new("AXValue");
     let mut settable = 0;
     belongs_to(window, pid)
@@ -202,7 +258,8 @@ fn is_target(pid: i32, window: &CFType, field: &CFType) -> bool {
         && attribute_true(field, "AXEnabled")
         && attribute_true(field, "AXFocused")
         && element(field, "AXWindow").is_some_and(|owner| owner == *window)
-        && native_ancestry(pid, window, field)
+        && native_ancestry(pid, window, field, budget)
+        && Instant::now() < budget
         && (unsafe {
             AXUIElementIsAttributeSettable(
                 field.as_CFTypeRef(),
@@ -213,9 +270,12 @@ fn is_target(pid: i32, window: &CFType, field: &CFType) -> bool {
         && settable != 0
 }
 
-fn native_ancestry(pid: i32, window: &CFType, field: &CFType) -> bool {
+fn native_ancestry(pid: i32, window: &CFType, field: &CFType, budget: Instant) -> bool {
     let mut current = field.clone();
     for _ in 0..12 {
+        if Instant::now() >= budget {
+            return false;
+        }
         let Some(parent) = element(&current, "AXParent") else {
             return false;
         };
@@ -375,27 +435,61 @@ unsafe extern "C" fn handle_hotkey(_: EventRef, event: EventRef, data: *mut c_vo
 
 #[cfg(test)]
 mod tests {
-    use super::{Focus, RunningTarget, TargetError, supported_app, validate_focus};
+    use super::{Focus, RunningTarget, TargetError, supported_app, validate_focus, visible_peer};
 
     fn fixture(pid: i32, start: u64, window: u16, field: u16) -> Focus<u16> {
         Focus {
             process: RunningTarget { pid, start },
             window,
             field,
+            peer: "synthetic.test:5900".into(),
         }
     }
 
     #[test]
-    fn rejects_changed_app_process_window_or_field() {
+    fn rejects_changed_app_process_window_field_or_peer() {
         let saved = fixture(10, 20, 30, 40);
         assert_eq!(validate_focus(&saved, &fixture(10, 20, 30, 40)), Ok(()));
+        let mut other_peer = fixture(10, 20, 30, 40);
+        other_peer.peer = "other.test:5900".into();
         for other in [
             fixture(11, 20, 30, 40),
             fixture(10, 21, 30, 40),
             fixture(10, 20, 31, 40),
             fixture(10, 20, 30, 41),
+            other_peer,
         ] {
             assert_eq!(validate_focus(&saved, &other), Err(TargetError::Changed));
+        }
+    }
+
+    #[test]
+    fn peer_must_match_document_and_visible_title() {
+        let title = "Connect to Synthetic.TEST";
+        assert_eq!(
+            visible_peer("vnc://synthetic.test:5901/", title).as_deref(),
+            Some("synthetic.test:5901"),
+        );
+        for document in [
+            "",
+            "https://synthetic.test",
+            "vnc://synthetic.test/a",
+            "vnc://synthetic.test?b",
+            "vnc://synthetic.test:0",
+            "vnc://synthetic.test:65536",
+            "vnc://synthetic.test.evil",
+            "vnc://synthetic.test@other.test",
+            "vnc://synthetic.test#other.test",
+        ] {
+            assert!(visible_peer(document, title).is_none());
+        }
+        for title in [
+            "Screen Sharing",
+            "other.test",
+            "not-synthetic.test",
+            "synthetic.test.example",
+        ] {
+            assert!(visible_peer("vnc://synthetic.test", title).is_none());
         }
     }
 

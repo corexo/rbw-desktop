@@ -97,14 +97,39 @@ impl VaultView {
     }
 
     pub(crate) fn leave_across(&mut self, cx: &mut Context<Self>) {
-        if let Some(across) = self.across.take() {
-            #[cfg(all(target_os = "macos", feature = "native-autofill"))]
-            if let Some(expires) = across.autofill {
-                autofill::cancel(expires, cx);
-            }
-            drop(across);
+        if self.discard_across(cx) {
             self.refilter(cx);
             cx.notify();
+        }
+    }
+
+    pub(super) fn discard_across(&mut self, _cx: &mut gpui::App) -> bool {
+        let Some(across) = self.across.take() else {
+            return false;
+        };
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        if let Some(expires) = across.autofill {
+            autofill::cancel(expires, _cx);
+        }
+        drop(across);
+        true
+    }
+
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    pub(crate) fn dismiss_autofill(&mut self, cx: &mut Context<Self>) {
+        if let Some(expires) = self.across.as_ref().and_then(|across| across.autofill) {
+            autofill::cancel(expires, cx);
+            self.clear_autofill(expires, cx);
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    pub(crate) fn clear_autofill(&mut self, expires: Instant, cx: &mut Context<Self>) {
+        if let Some(across) = &mut self.across
+            && across.autofill == Some(expires)
+        {
+            across.autofill = None;
+            self.filter_across(cx);
         }
     }
 

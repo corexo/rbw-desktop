@@ -708,7 +708,7 @@ On macOS, build and run with `cargo run --locked -p rbw-desktop --features nativ
 2. Select an entry in Fastwarden. Its row shows which vault owns it. Confirm the destination and choose **Prepare Autofill**.
 3. Return to the same field and press **Command–Option–Shift–F** again within 30 seconds of the first press.
 
-The experiment fills one password through macOS Accessibility. The target must be the system copy of Screen Sharing, and the window and field must pass the same checks on both presses. Browser fields, other applications, username fields and verification codes are outside this experiment. Unlock a protected entry in Fastwarden before starting this flow. The demo mode leaves the shortcut disabled. Use a disposable test vault and synthetic credentials when testing the integration manually.
+The experiment fills one password through macOS Accessibility. The target must be the system copy of Screen Sharing. The focused window must report a `vnc://host[:port]` document and show the same hostname in its title. Fastwarden displays this app-reported peer before confirmation and checks it again with the same window and field immediately before the write. A dialog that does not expose this information is unsupported. The integration with an actual Screen Sharing dialog has not been verified. Browser fields, other applications, username fields and verification codes are outside this experiment. Unlock a protected entry in Fastwarden before starting this flow. The demo mode leaves the shortcut disabled. Use a disposable test vault and synthetic credentials when testing the integration manually.
 
 The automated tests use fake vaults and synthetic field identities.
 
