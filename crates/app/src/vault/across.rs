@@ -13,7 +13,7 @@ use crate::backend;
 pub(super) struct Across {
     index: Option<search_index::SearchIndex>,
     visible: Vec<usize>,
-    selected: usize,
+    selected: Option<usize>,
     /// The selection to restore after a refresh, including a refresh superseding another.
     restore: Option<(AccountId, ItemId)>,
     scroll: UniformListScrollHandle,
@@ -26,7 +26,7 @@ impl Across {
         Self {
             index: None,
             visible: Vec::new(),
-            selected: 0,
+            selected: None,
             restore,
             scroll: UniformListScrollHandle::new(),
             _load: load,
@@ -37,7 +37,7 @@ impl Across {
         self.index
             .as_ref()?
             .rows
-            .get(*self.visible.get(self.selected)?)
+            .get(*self.visible.get(self.selected?)?)
     }
 
     fn selection_to_restore(&self) -> Option<(AccountId, ItemId)> {
@@ -54,18 +54,17 @@ impl Across {
             .enumerate()
             .filter_map(|(i, row)| row.item.matches(query).then_some(i))
             .collect();
-        self.selected = self
-            .restore
-            .take()
-            .and_then(|(owner, id)| {
-                self.visible.iter().position(|&i| {
-                    let row = &index.rows[i];
-                    row.account == owner && row.item.summary.id == id
-                })
-            })
-            .unwrap_or(0);
-        self.scroll
-            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        self.selected = match &self.restore {
+            Some((owner, id)) => self.visible.iter().position(|&i| {
+                let row = &index.rows[i];
+                &row.account == owner && &row.item.summary.id == id
+            }),
+            None => (!self.visible.is_empty()).then_some(0),
+        };
+        if let Some(selected) = self.selected {
+            self.scroll
+                .scroll_to_item(selected, ScrollStrategy::Nearest);
+        }
     }
 }
 
@@ -110,15 +109,19 @@ impl VaultView {
     }
 
     pub(super) fn step_across(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if let Some(across) = &mut self.across {
-            across.selected = if forward {
-                (across.selected + 1).min(across.visible.len().saturating_sub(1))
-            } else {
-                across.selected.saturating_sub(1)
+        if let Some(across) = &mut self.across
+            && let Some(last) = across.visible.len().checked_sub(1)
+        {
+            let selected = match (across.selected, forward) {
+                (Some(i), true) => (i + 1).min(last),
+                (Some(i), false) => i.saturating_sub(1),
+                (None, true) => 0,
+                (None, false) => last,
             };
+            across.selected = Some(selected);
             across
                 .scroll
-                .scroll_to_item(across.selected, ScrollStrategy::Nearest);
+                .scroll_to_item(selected, ScrollStrategy::Nearest);
             cx.notify();
         }
     }
@@ -212,7 +215,7 @@ impl VaultView {
                             let subtitle = item
                                 .subtitle
                                 .as_ref()
-                                .map_or_else(|| name.clone(), |user| format!("{user} · {name}"));
+                                .map_or_else(|| name.clone(), |user| format!("{name} · {user}"));
                             let accessible = format!("{}, {subtitle}", item.name);
                             let target = row.clone();
                             let open =
@@ -222,7 +225,7 @@ impl VaultView {
                                     ("all-accounts-result", pos),
                                     item.name.clone(),
                                     Some(subtitle.into()),
-                                    pos == across.selected,
+                                    Some(pos) == across.selected,
                                 )
                                 .accessibility_label(accessible)
                                 .on_click(open),
@@ -316,7 +319,7 @@ mod tests {
         let mut before = Across::loading(None, Task::ready(()));
         before.index = Some(index());
         before.filter("shared");
-        before.selected = 1;
+        before.selected = Some(1);
 
         // A second reload can replace one that has not finished yet.
         let pending = Across::loading(before.selection_to_restore(), Task::ready(()));
@@ -325,7 +328,24 @@ mod tests {
         after.filter("shared");
         assert_eq!(
             after.selected_row().unwrap().open_request(&accounts),
-            Some(Request::OpenItem(accounts[1].id.clone(), shared.id))
+            Some(Request::OpenItem(accounts[1].id.clone(), shared.id.clone()))
         );
+
+        // The selected owner locks. A surviving duplicate cannot take its place,
+        // even after another account update or when only unrelated items remain.
+        for remaining_name in ["Shared", "Different"] {
+            let mut next = Across::loading(after.selection_to_restore(), Task::ready(()));
+            let remaining = super::super::tests::item(remaining_name, ItemKind::Login);
+            next.index = Some(search_index::SearchIndex {
+                rows: vec![search_index::SearchRow {
+                    account: accounts[0].id.clone(),
+                    item: super::super::Indexed::new(remaining),
+                }],
+                failed: vec![],
+            });
+            next.filter("");
+            assert!(next.selected_row().is_none());
+            after = next;
+        }
     }
 }
