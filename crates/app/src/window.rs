@@ -419,9 +419,7 @@ impl MainWindow {
                 });
             }
             Screen::Vault(vault) => {
-                vault.update(cx, |vault, cx| {
-                    vault.set_account(account, accounts, window, cx)
-                });
+                vault.update(cx, |vault, cx| vault.set_account(account, accounts, cx));
             }
             Screen::SignIn(sign_in) => {
                 sign_in.update(cx, |sign_in, cx| sign_in.set_accounts(accounts, cx));
@@ -491,15 +489,25 @@ impl MainWindow {
 
     fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         match request {
-            Request::Show(id) => {
-                if let Screen::Vault(view) = &self.screen
-                    && view.read(cx).account() == &id
-                {
-                    view.update(cx, |vault, cx| vault.leave_across(cx));
-                }
-                self.show_account(id, window, cx);
-            }
+            Request::Show(id) => self.show_account(id, window, cx),
             Request::OpenItem(account, item) => self.open_item(account, item, window, cx),
+            Request::ConfirmCode(owner, item) => {
+                if self
+                    .account_list(cx)
+                    .iter()
+                    .any(|current| accounts::same_unlocked_profile(&owner, current))
+                {
+                    self.open_item(owner.id, item, window, cx);
+                    alerts::toast(
+                        "Confirm this item in its vault, then copy its verification code.",
+                        window,
+                        cx,
+                    );
+                } else {
+                    accounts::refresh(cx);
+                    alerts::toast("The account changed. Search again.", window, cx);
+                }
+            }
             Request::AddAccount => self.add_account(window, cx),
             Request::CancelAdd => self.show_current(window, cx),
             Request::Locked(id) => self.locked_here = Some(id),
@@ -552,6 +560,11 @@ impl MainWindow {
 
     /// Shows this account, in whatever state it is.
     pub fn show_account(&mut self, id: AccountId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Vault(view) = &self.screen
+            && view.read(cx).account() == &id
+        {
+            view.update(cx, |vault, cx| vault.leave_across(cx));
+        }
         self.choose(Some(id), cx);
         if !matches!(self.screen, Screen::Unavailable(_)) {
             self.show_current(window, cx);

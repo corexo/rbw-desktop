@@ -11,7 +11,7 @@ use gpui::{App, Global, Subscription, Task, Window};
 use rbw_desktop_core::{Account, Backend, Error, ItemContent, ItemId, Secret};
 use rbw_desktop_ui::Confirmation;
 
-use crate::accounts::{Accounts, same_unlocked_profile, with_unlocked_profile};
+use crate::accounts::{Accounts, read_from_unlocked_profile, same_unlocked_profile};
 use crate::{alerts, backend, window};
 
 const LIFETIME: Duration = Duration::from_secs(30);
@@ -387,7 +387,7 @@ impl Selection {
     fn read(&self, backend: &dyn Backend) -> rbw_desktop_core::Result<Secret> {
         // Only a confirmed request reaches here. Check owning profile before
         // asking for an unprotected item and again before using the reply.
-        let item = with_unlocked_profile(backend, &self.account, |profile| {
+        let item = read_from_unlocked_profile(backend, &self.account, |profile| {
             backend.item(profile, &self.item)
         })?;
         if item.reprompt {

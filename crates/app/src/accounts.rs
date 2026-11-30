@@ -305,6 +305,8 @@ pub enum Request {
     /// Show this account, in whatever state it is.
     Show(AccountId),
     OpenItem(AccountId, ItemId),
+    /// A protected code must be confirmed from its owning vault.
+    ConfirmCode(Account, ItemId),
     AddAccount,
     /// Ask, then sign out of this account and remove it from this computer.
     SignOut(AccountId),
@@ -325,9 +327,9 @@ pub(crate) fn same_unlocked_profile(expected: &Account, current: &Account) -> bo
         && current.server == expected.server
 }
 
-/// rbw commands address a profile by name. Check its current identity before
-/// the command and before acting on its reply, including a re-prompt request.
-pub(crate) fn with_unlocked_profile<T>(
+/// Only for reads: CLI profile lookups are separate requests. An owner
+/// check can discard stale output, but cannot undo a credential delivery.
+pub(crate) fn read_from_unlocked_profile<T>(
     backend: &dyn rbw_desktop_core::Backend,
     expected: &Account,
     operation: impl FnOnce(&AccountId) -> rbw_desktop_core::Result<T>,

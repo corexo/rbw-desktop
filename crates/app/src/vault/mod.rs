@@ -111,7 +111,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", SelectNext, Some("AccountSearch > Input")),
         KeyBinding::new("up", SelectPrevious, Some("AccountSearch > Input")),
         KeyBinding::new("escape", ClearSearch, Some("AccountSearch > Input")),
-        KeyBinding::new("escape", ClearSearch, Some("AccountCode > Input")),
         KeyBinding::new("down", SelectNext, Some("VaultList")),
         KeyBinding::new("up", SelectPrevious, Some("VaultList")),
         KeyBinding::new("shift-f10", OpenContextMenu, Some("VaultList")),
@@ -632,7 +631,6 @@ impl VaultView {
         &mut self,
         account: Account,
         accounts: Vec<Account>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if account == self.account && accounts == self.accounts {
@@ -642,15 +640,14 @@ impl VaultView {
         self.last_sync = account.last_sync;
         self.account = account;
         self.accounts = accounts;
-        if self.across.is_some() {
-            self.load_across(window, cx);
-        }
         if synced {
             self.reload(cx);
             self.detail.update(cx, |detail, cx| {
                 detail.forget_shapes();
                 detail.reload(cx);
             });
+        } else if self.across.is_some() {
+            self.load_across(cx);
         }
         cx.notify();
     }
@@ -665,6 +662,9 @@ impl VaultView {
     /// What a search looks through, what the vault holds and the icons to
     /// read ahead are worked out with them, off the main thread.
     fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.across.is_some() {
+            self.load_across(cx);
+        }
         let account = self.account_id();
         let first_load = matches!(self.items, Load::Loading);
         let (filter, only, query) = (self.filter.clone(), self.only, self.query(cx));
@@ -977,10 +977,6 @@ impl VaultView {
     }
 
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.code_prompt() {
-            window.focus(&prompt.focus_handle(cx), cx);
-            return;
-        }
         self.search
             .update(cx, |search, cx| search.focus(window, cx));
     }
@@ -1405,9 +1401,7 @@ impl AccountMenu for VaultView {
 
 impl Focusable for VaultView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if let Some(prompt) = self.code_prompt() {
-            prompt.focus_handle(cx)
-        } else if self.across.is_some() {
+        if self.across.is_some() {
             self.search.focus_handle(cx)
         } else {
             self.list_focus.clone()
