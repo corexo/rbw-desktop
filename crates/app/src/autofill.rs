@@ -3,8 +3,7 @@
 #[path = "autofill_macos.rs"]
 mod macos;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
@@ -40,22 +39,77 @@ trait Destination {
     ) -> Result<(), TargetError>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum WriteState {
+    #[default]
+    Ready,
+    Revoked,
+    Dispatching,
+    Finished,
+}
+
+#[derive(Default)]
+struct Handoff {
+    state: Mutex<WriteState>,
+    finished: Condvar,
+}
+
 #[derive(Clone, Default)]
-struct WritePermit(Arc<AtomicBool>);
+struct WritePermit(Arc<Handoff>);
 
 impl WritePermit {
     fn revoke(&self) {
-        self.0.store(true, Ordering::Release);
+        let mut state = self.0.state.lock().expect("autofill permit");
+        if *state == WriteState::Ready {
+            *state = WriteState::Revoked;
+        }
     }
 
     fn check(&self, expires: Instant, now: Instant) -> Result<(), TargetError> {
-        if self.0.load(Ordering::Acquire) {
-            Err(TargetError::Revoked)
-        } else if now >= expires {
-            Err(TargetError::Expired)
-        } else {
-            Ok(())
+        Self::check_ready(*self.0.state.lock().expect("autofill permit"), expires, now)
+    }
+
+    fn check_ready(state: WriteState, expires: Instant, now: Instant) -> Result<(), TargetError> {
+        match state {
+            WriteState::Revoked => Err(TargetError::Revoked),
+            WriteState::Ready if now >= expires => Err(TargetError::Expired),
+            WriteState::Ready => Ok(()),
+            WriteState::Dispatching | WriteState::Finished => Err(TargetError::Failed),
         }
+    }
+
+    /// The one-shot boundary between an attempt that can still be revoked
+    /// and a write already handed to the OS. Never hold the mutex during I/O.
+    fn claim(
+        &self,
+        expires: Instant,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<WriteGrant<'_>, TargetError> {
+        let mut state = self.0.state.lock().expect("autofill permit");
+        Self::check_ready(*state, expires, now())?;
+        *state = WriteState::Dispatching;
+        Ok(WriteGrant { handoff: &self.0 })
+    }
+
+    fn wait_for_started_write(&self) {
+        let state = self.0.state.lock().expect("autofill permit");
+        drop(
+            self.0
+                .finished
+                .wait_while(state, |state| *state == WriteState::Dispatching)
+                .expect("autofill write completion"),
+        );
+    }
+}
+
+struct WriteGrant<'a> {
+    handoff: &'a Handoff,
+}
+
+impl Drop for WriteGrant<'_> {
+    fn drop(&mut self) {
+        *self.handoff.state.lock().expect("autofill permit") = WriteState::Finished;
+        self.handoff.finished.notify_all();
     }
 }
 
@@ -381,22 +435,35 @@ pub fn cancel(expires: Instant, cx: &mut App) {
     }
 }
 
-pub fn account_lock_requested(id: &AccountId, cx: &mut App) {
-    let Some(state) = cx.try_global::<Autofill>() else {
-        return;
-    };
-    if let Some(guard) = &state.filling {
+/// Revokes a queued autofill synchronously. The returned barrier belongs on
+/// the backend thread, before lock or sign-out. It waits only when handing
+/// the value to macOS already won the race with revocation.
+pub fn account_lock_requested(id: &AccountId, cx: &mut App) -> impl FnOnce() + Send + use<> {
+    let permit = cx.try_global::<Autofill>().and_then(|state| {
+        let guard = state
+            .filling
+            .as_ref()
+            .filter(|guard| guard.account.id == *id)?;
         guard.lock_requested(id);
-    }
-    let expires = state.pending.as_ref().and_then(|pending| {
-        pending
-            .selection()
-            .filter(|selection| selection.account.id == *id)
-            .map(|_| pending.expires)
+        Some(guard.permit.clone())
     });
+    let expires = cx
+        .try_global::<Autofill>()
+        .and_then(|state| state.pending.as_ref())
+        .and_then(|pending| {
+            pending
+                .selection()
+                .filter(|selection| selection.account.id == *id)
+                .map(|_| pending.expires)
+        });
     if let Some(expires) = expires {
         cancel(expires, cx);
         cx.defer(move |cx| clear_chooser(expires, cx));
+    }
+    move || {
+        if let Some(permit) = permit {
+            permit.wait_for_started_write();
+        }
     }
 }
 
@@ -566,9 +633,10 @@ mod tests {
             checked_write(
                 expires,
                 &permit,
-                now,
+                &now,
                 || self.validate(),
                 || {
+                    let _grant = permit.claim(expires, &now)?;
                     assert!(password.expose() == "synthetic-password");
                     self.writes.set(self.writes.get() + 1);
                     Ok(())

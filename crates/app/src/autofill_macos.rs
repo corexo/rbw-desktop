@@ -126,7 +126,7 @@ impl NativeField {
     ) -> Result<(), TargetError> {
         let attribute = CFString::new("AXValue");
         let value = CFString::new(value);
-        permit.check(expires, Instant::now())?;
+        let _grant = permit.claim(expires, Instant::now)?;
         let status = unsafe {
             AXUIElementSetAttributeValue(
                 self.0.field.as_CFTypeRef(),
@@ -354,10 +354,7 @@ fn visible_peer(document: &str, title: &str) -> Option<String> {
     let authority = document.strip_prefix("vnc://")?;
     let authority = authority.strip_suffix('/').unwrap_or(authority);
     let (host, port) = match authority.split_once(':') {
-        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
-            (host, port.parse::<u16>().ok().filter(|&p| p > 0)?)
-        }
-        Some(_) => return None,
+        Some((host, port)) => (host, parse_port(port)?),
         None => (authority, 5900),
     };
     if host.len() > 253
@@ -370,13 +367,31 @@ fn visible_peer(document: &str, title: &str) -> Option<String> {
                     .iter()
                     .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
         })
-        || !title
-            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_'))
-            .any(|token| token.eq_ignore_ascii_case(host))
     {
         return None;
     }
-    Some(format!("{}:{port}", host.to_ascii_lowercase()))
+    let mut visible = false;
+    for token in
+        title.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_' | ':'))
+    {
+        let (label, port_in_title) = token
+            .split_once(':')
+            .map_or((token, None), |(label, number)| (label, Some(number)));
+        if label.eq_ignore_ascii_case(host) {
+            if port_in_title.is_some_and(|number| parse_port(number) != Some(port)) {
+                return None;
+            }
+            visible = true;
+        }
+    }
+    visible.then(|| format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
+fn parse_port(port: &str) -> Option<u16> {
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|&port| port != 0)
 }
 
 fn attribute_is(element: &CFType, name: &str, expected: &str) -> bool {
@@ -670,10 +685,112 @@ mod tests {
     }
 
     #[test]
+    fn revocation_after_preliminary_check_wins_before_the_write_claim() {
+        let worker = Worker::new(|| ()).unwrap();
+        let permit = WritePermit::default();
+        let job_permit = permit.clone();
+        let (reached_write, waiting) = mpsc::sync_channel(0);
+        let (resume, interrupted) = mpsc::sync_channel(0);
+        let result = worker
+            .enqueue(move |_| {
+                let expires = Instant::now() + Duration::from_secs(5);
+                checked_write(
+                    expires,
+                    &job_permit,
+                    Instant::now,
+                    || Ok(()),
+                    || {
+                        reached_write.send(()).map_err(|_| TargetError::Failed)?;
+                        interrupted
+                            .recv_timeout(Duration::from_secs(5))
+                            .map_err(|_| TargetError::Failed)?;
+                        let _grant = job_permit.claim(expires, Instant::now)?;
+                        panic!("a successfully revoked handoff must not write");
+                    },
+                )
+            })
+            .unwrap();
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        permit.revoke();
+        resume.send(()).unwrap();
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(TargetError::Revoked),
+        );
+    }
+
+    #[test]
+    fn a_source_lock_waits_for_an_already_started_write() {
+        use rbw_desktop_core::LockState;
+        use std::{sync::Arc, thread};
+
+        let backend = Arc::new(FakeBackend::new());
+        let id = backend.accounts().unwrap()[0].id.clone();
+        backend.unlock_now(&id);
+        let worker = Worker::new(|| ()).unwrap();
+        let permit = WritePermit::default();
+        let job_permit = permit.clone();
+        let (claimed, waiting) = mpsc::sync_channel(0);
+        let (resume, writing) = mpsc::sync_channel(0);
+        let write = worker
+            .enqueue(move |_| {
+                let expires = Instant::now() + Duration::from_secs(5);
+                let _grant = job_permit.claim(expires, Instant::now)?;
+                claimed.send(()).map_err(|_| TargetError::Failed)?;
+                writing
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| TargetError::Failed)
+            })
+            .unwrap();
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The UI can request lock while the already-dispatched write is in
+        // progress. Only its backend task waits for the write to finish.
+        permit.revoke();
+        let (started, backend_started) = mpsc::sync_channel(0);
+        let (backend_locked, locked) = mpsc::sync_channel(1);
+        let locking = {
+            let backend = backend.clone();
+            let id = id.clone();
+            thread::spawn(move || {
+                started.send(()).unwrap();
+                permit.wait_for_started_write();
+                backend.lock(&id).unwrap();
+                backend_locked.send(()).unwrap();
+            })
+        };
+        backend_started
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(locked.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(backend.account(&id).unwrap().state, LockState::Unlocked);
+        resume.send(()).unwrap();
+        assert_eq!(write.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        locked.recv_timeout(Duration::from_secs(5)).unwrap();
+        locking.join().unwrap();
+        assert_eq!(backend.account(&id).unwrap().state, LockState::Locked);
+    }
+
+    #[test]
     fn peer_must_match_document_and_visible_title() {
         let title = "Connect to Synthetic.TEST";
         assert_eq!(
             visible_peer("vnc://synthetic.test:5901/", title).as_deref(),
+            Some("synthetic.test:5901"),
+        );
+        for title in [
+            "Connect to synthetic.test:5902",
+            "Connect to synthetic.test:abc",
+            "Connect to synthetic.test:5901, synthetic.test:5902",
+        ] {
+            assert!(visible_peer("vnc://synthetic.test:5901", title).is_none());
+        }
+        assert_eq!(
+            visible_peer(
+                "vnc://synthetic.test:5901",
+                "Connect to synthetic.test:5901"
+            )
+            .as_deref(),
             Some("synthetic.test:5901"),
         );
         for document in [
