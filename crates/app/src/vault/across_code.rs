@@ -34,7 +34,7 @@ fn unlocked(row: &SearchRow, accounts: &[Account]) -> bool {
 fn read_code(backend: &dyn Backend, row: &SearchRow) -> Result<VerificationCode> {
     let code = backend.verification_code(&row.account, &row.item.summary.id)?;
     // A lock or sign-out may have completed while rbw was returning the code.
-    if !unlocked(row, &backend.accounts()?) {
+    if backend.account(&row.account)?.state != LockState::Unlocked {
         return Err(Error::Locked);
     }
     Ok(code)
@@ -217,7 +217,7 @@ impl VaultView {
 mod tests {
     use super::*;
     use crate::vault::search_index;
-    use rbw_desktop_core::{FakeBackend, ItemContent};
+    use rbw_desktop_core::{FakeBackend, ItemContent, Operation};
 
     #[test]
     fn only_the_current_periods_code_can_reach_the_clipboard() {
@@ -281,6 +281,11 @@ mod tests {
 
         assert!(matches!(read_code(&backend, first), Err(Error::NotFound)));
         assert!(read_code(&backend, second).is_ok());
+        // A code read can succeed while the following status check detects
+        // a lock or goes unavailable. Neither may release the fetched code.
+        backend.fail(Operation::Account, Error::Offline);
+        assert!(matches!(read_code(&backend, second), Err(Error::Offline)));
+        backend.succeed(Operation::Account);
         backend.lock(&second.account).unwrap();
         assert!(!unlocked(second, &backend.accounts().unwrap()));
         assert!(matches!(read_code(&backend, second), Err(Error::Locked)));
