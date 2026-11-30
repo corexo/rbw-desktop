@@ -1107,4 +1107,51 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn replacing_another_profile_requires_a_new_selection_even_for_the_same_item_id() {
+        use rbw_desktop_core::Server;
+        let fake = std::sync::Arc::new(FakeBackend::empty());
+        let first = fake
+            .add_account(&Server::BitwardenCom, "first@example.invalid")
+            .unwrap();
+        fake.unlock_now(&first);
+        let add_owner = |server: Server| {
+            let owner = fake.add_account(&server, "other@example.invalid").unwrap();
+            fake.unlock_now(&owner);
+            fake.add_logins(&owner, 1);
+            let id = fake.items(&owner).unwrap().remove(0).id;
+            let mut item = fake.item(&owner, &id).unwrap();
+            let ItemContent::Login(login) = &mut item.data.content else {
+                panic!("expected login")
+            };
+            login.totp = "synthetic seed".into();
+            fake.edit_item(&owner, &id, &item.data).unwrap();
+            (owner, id)
+        };
+        let original = add_owner(Server::BitwardenCom);
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        cx.update(|window, cx| main.update(cx, |main, cx| main.show_account(first, window, cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected vault")
+            };
+            vault
+                .clone()
+                .update(cx, |vault, cx| vault.show_across(window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(window.is_action_available(&crate::vault::CopyCode, cx)));
+        fake.remove_account(&original.0).unwrap();
+        assert_eq!(add_owner(Server::BitwardenEu), original);
+        cx.update(|_, cx| accounts::refresh(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(!window.is_action_available(&crate::vault::CopyCode, cx)));
+        cx.dispatch_action(crate::vault::CopyCode);
+        cx.update(|_, cx| assert_eq!(crate::clipboard::copy_count(cx), 0));
+        cx.simulate_keystrokes("down");
+        cx.update(|window, cx| assert!(window.is_action_available(&crate::vault::CopyCode, cx)));
+    }
 }

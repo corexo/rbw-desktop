@@ -649,6 +649,9 @@ impl VaultView {
         }
         let synced = account.last_sync != self.last_sync;
         self.last_sync = account.last_sync;
+        if let Some(across) = &mut self.across {
+            across.accounts_changed(&self.accounts, &accounts);
+        }
         self.account = account;
         self.accounts = accounts;
         if synced {

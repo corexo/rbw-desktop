@@ -56,6 +56,22 @@ impl Across {
             .unwrap_or_else(|| self.restore.clone())
     }
 
+    pub(super) fn accounts_changed(&mut self, before: &[Account], now: &[Account]) {
+        if let Selection::Item(owner, _) = self.selection_to_restore()
+            && !before
+                .iter()
+                .find(|account| account.id == owner)
+                .is_some_and(|old| {
+                    now.iter()
+                        .any(|current| crate::accounts::same_unlocked_profile(old, current))
+                })
+        {
+            // Profile names and item IDs can both recur after an account is replaced.
+            self.selected = None;
+            self.restore = Selection::Cleared;
+        }
+    }
+
     fn filter(&mut self, query: &str) {
         let Some(index) = &self.index else { return };
         self.visible = index
