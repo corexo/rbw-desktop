@@ -972,6 +972,13 @@ impl VaultView {
     }
 
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if self.across.is_none()
+            && self
+                .detail
+                .update(cx, |detail, cx| detail.focus_password_for_find(window, cx))
+        {
+            return;
+        }
         self.search
             .update(cx, |search, cx| search.focus(window, cx));
     }
