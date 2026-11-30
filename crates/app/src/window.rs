@@ -874,6 +874,16 @@ mod tests {
             assert!(view.read(cx).in_account_search());
             assert_eq!(crate::clipboard::copy_count(cx), 0);
         });
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                cx.debug_bounds(
+                    "toast: Confirmation required. Open this entry in its vault to copy the code."
+                )
+                .is_some()
+            );
+            assert!(cx.debug_bounds("item-password-prompt").is_none());
+        }
         // Only a separate, deliberate Open action takes the user to the owning vault.
         cx.update(|_, cx| start.update(cx, |vault, cx| vault.open_selected_across(cx)));
         cx.run_until_parked();
@@ -884,6 +894,8 @@ mod tests {
             assert_eq!(view.read(cx).account(), &owner.id);
             assert!(!view.read(cx).in_account_search());
         });
+        #[cfg(debug_assertions)]
+        assert!(cx.debug_bounds("item-password-prompt").is_some());
     }
 
     #[test]
@@ -1032,6 +1044,27 @@ mod tests {
             };
             vault.entity_id()
         });
+        let mut panel_app = cx.cx.clone();
+        let mut panel_window = None;
+        if replace_profile {
+            panel_app.update(crate::panel::init);
+            let (_, panel_cx) = panel_app.add_window_view(|window, cx| {
+                let panel = cx.new(|cx| crate::panel::QuickPanel::new(window, cx));
+                gpui::base::Root::new(panel, window, cx)
+            });
+            panel_cx.simulate_keystrokes("z q z");
+            fake.fail(
+                rbw_desktop_core::Operation::VerificationCode,
+                Error::RepromptRequired,
+            );
+            panel_cx.simulate_keystrokes(crate::secondary!("alt-c"));
+            panel_cx.run_until_parked();
+            #[cfg(debug_assertions)]
+            assert!(panel_cx.debug_bounds("item-password-prompt").is_some());
+            panel_cx.simulate_keystrokes("a b");
+            fake.succeed(rbw_desktop_core::Operation::VerificationCode);
+            panel_window = Some(panel_cx);
+        }
         if replace_profile {
             fake.remove_account(&second).unwrap();
             let replacement = fake
@@ -1044,6 +1077,11 @@ mod tests {
         }
         cx.update(|_, cx| accounts::refresh(cx));
         cx.run_until_parked();
+        if let Some(panel_cx) = panel_window {
+            panel_cx.run_until_parked();
+            #[cfg(debug_assertions)]
+            assert!(panel_cx.debug_bounds("item-password-prompt").is_none());
+        }
         cx.update(|_, cx| {
             assert!(
                 cx.read_from_clipboard()

@@ -282,7 +282,7 @@ pub struct QuickPanel {
 }
 
 impl QuickPanel {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // A pop-up without traffic lights; Linux draws no title bar here.
         #[cfg(target_os = "macos")]
         window.set_native_titlebar_visibility(false);
@@ -386,12 +386,13 @@ impl QuickPanel {
             self.unlocking = false;
         }
         let was_unlocked = self.loaded.is_some();
-        if unlocked != self.loaded {
-            let same_account = matches!(
-                (&unlocked, &self.loaded),
-                (Some((now, _)), Some((before, _))) if now == before
-            );
-            if !same_account {
+        let same_owner = self
+            .account
+            .as_ref()
+            .zip(account.as_ref())
+            .is_some_and(|(before, now)| crate::accounts::same_unlocked_profile(before, now));
+        if unlocked != self.loaded || (was_unlocked && !same_owner) {
+            if !same_owner || !was_unlocked {
                 self.forget_account(window, cx);
             }
             self.loaded = unlocked.clone();
@@ -412,7 +413,7 @@ impl QuickPanel {
                 }
             }
         }
-        if self.loaded.is_some() && !was_unlocked && self.tab == Tab::Passwords {
+        if self.loaded.is_some() && (!was_unlocked || !same_owner) && self.tab == Tab::Passwords {
             self.focus_search(window, cx);
         }
         self.account = account;
@@ -421,6 +422,11 @@ impl QuickPanel {
 
     /// Forgets the account shown, which locked or gave its place to another.
     fn forget_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unlock_task = Task::ready(());
+        self.lock_task = Task::ready(());
+        self.unlocking = false;
+        self.locking = false;
+        self.pointed = None;
         self.load_task = Task::ready(());
         self.copy_task = Task::ready(());
         if let Some(asking) = self.asking.take() {

@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, BoxShadow, Context, IntoElement, ParentElement, SharedString, Styled, Task,
-    Window, div, px,
+    AnyElement, App, BoxShadow, Context, InteractiveElement as _, IntoElement, ParentElement,
+    SharedString, Styled, Task, Window, div, px,
 };
 
 use crate::motion as m;
@@ -57,6 +57,7 @@ impl ToastSlot {
         let colors = &cx.theme().colors;
         Some(
             div()
+                .debug_selector(|| format!("toast: {message}"))
                 .absolute()
                 .bottom(px(16.) + px(10.) * p)
                 .left_0()
