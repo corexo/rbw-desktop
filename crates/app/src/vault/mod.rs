@@ -434,6 +434,7 @@ pub struct VaultView {
     drew: std::ops::Range<usize>,
     selected: Option<ItemId>,
     pending_reveal: PendingReveal,
+    pub(super) restricted_open: Option<ItemId>,
     /// The selection's row among `visible`, kept with them.
     selected_index: Option<usize>,
     /// Where the selection's highlight is drawn, in rows, as it slides.
@@ -507,7 +508,7 @@ impl VaultView {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.query_changed(cx),
                 InputEvent::PressEnter { .. } if this.across.is_some() => {
-                    this.open_selected_across(cx)
+                    this.open_selected_across(window, cx)
                 }
                 InputEvent::PressEnter { .. } => {
                     window.focus(&this.list_focus, cx);
@@ -547,6 +548,7 @@ impl VaultView {
             drew: 0..0,
             selected: None,
             pending_reveal: PendingReveal::default(),
+            restricted_open: None,
             selected_index: None,
             highlight_at: None,
             highlight_jumps: false,
@@ -626,6 +628,10 @@ impl VaultView {
     #[cfg(all(test, feature = "headless-tests"))]
     pub(crate) fn in_account_search(&self) -> bool {
         self.across.is_some()
+    }
+
+    pub(crate) fn restrict_open(&mut self, item: ItemId) {
+        self.restricted_open = Some(item);
     }
 
     pub(crate) fn owns_profile(&self, account: &Account) -> bool {
@@ -924,6 +930,9 @@ impl VaultView {
     /// Selects an item; `by_pointer` when it was clicked, which counts as
     /// using it.
     fn select_by(&mut self, item: Option<ItemId>, by_pointer: bool, cx: &mut Context<Self>) {
+        if self.restricted_open != item {
+            self.restricted_open = None;
+        }
         self.pending_reveal.selection_changed(item.as_ref());
         if by_pointer && let Some(item) = &item {
             recent::used(&self.account.id, item, cx);
@@ -1113,6 +1122,7 @@ impl VaultView {
     /// sidebar and the list's menu showed, and whether the items have
     /// arrived yet or not.
     pub(crate) fn reveal(&mut self, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        self.restricted_open = None;
         self.across = None;
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));

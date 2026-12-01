@@ -165,11 +165,7 @@ impl VaultView {
                     Err(Error::RepromptRequired) => {
                         // The CLI cannot bind a password submission to a previously
                         // observed profile. Keep the aggregate copy action read-only.
-                        alerts::toast(
-                            "Confirmation required. Open this entry in its vault to copy the code.",
-                            window,
-                            cx,
-                        );
+                        alerts::toast(super::across::PROTECTED_OPEN_NOTICE, window, cx);
                     }
                     Err(error @ (Error::Locked | Error::NotSignedIn | Error::AccountNotFound)) => {
                         crate::accounts::refresh(cx);

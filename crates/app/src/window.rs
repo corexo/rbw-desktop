@@ -503,7 +503,14 @@ impl MainWindow {
     fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         match request {
             Request::Show(id) => self.show_account(id, window, cx),
-            Request::OpenItem(account, item) => self.open_item(account, item, window, cx),
+            Request::OpenItem(account, item) => {
+                self.open_item(account.clone(), item.clone(), window, cx);
+                if let Screen::Vault(view) = &self.screen
+                    && view.read(cx).account() == &account
+                {
+                    view.update(cx, |vault, _| vault.restrict_open(item));
+                }
+            }
             Request::AddAccount => self.add_account(window, cx),
             Request::CancelAdd => self.show_current(window, cx),
             Request::Locked(id) => self.locked_here = Some(id),
@@ -813,10 +820,10 @@ mod tests {
         });
         cx.update(|_, cx| first.update(cx, |vault, cx| vault.load_across(cx)));
         cx.run_until_parked();
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
             first.update(cx, |vault, cx| {
                 vault.select_test_result(&accounts[1].id, &duplicate.id, cx);
-                vault.open_selected_across(cx)
+                vault.open_selected_across(window, cx)
             })
         });
         cx.run_until_parked();
@@ -890,24 +897,20 @@ mod tests {
         {
             assert!(
                 cx.debug_bounds(
-                    "toast: Confirmation required. Open this entry in its vault to copy the code."
+                    "toast: Confirmation required. Switch to this account using the account menu, then select the entry in its vault."
                 )
                 .is_some()
             );
             assert!(cx.debug_bounds("item-password-prompt").is_none());
         }
-        // Only a separate, deliberate Open action takes the user to the owning vault.
-        cx.update(|_, cx| start.update(cx, |vault, cx| vault.open_selected_across(cx)));
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            let Screen::Vault(view) = &main.read(cx).screen else {
-                panic!("expected owning vault")
-            };
-            assert_eq!(view.read(cx).account(), &owner.id);
-            assert!(!view.read(cx).in_account_search());
+        // A protected result cannot initiate a password submission from either action.
+        cx.update(|window, cx| {
+            start.update(cx, |vault, cx| vault.open_selected_across(window, cx))
         });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(start.read(cx).in_account_search()));
         #[cfg(debug_assertions)]
-        assert!(cx.debug_bounds("item-password-prompt").is_some());
+        assert!(cx.debug_bounds("item-password-prompt").is_none());
     }
 
     #[test]

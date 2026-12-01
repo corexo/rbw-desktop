@@ -265,7 +265,6 @@ pub struct QuickPanel {
     unlocking: bool,
     unlock_task: Task<()>,
     locking: bool,
-    lock_task: Task<()>,
     /// Made when its tab is first shown.
     generator: Option<Entity<Generator>>,
     focus: FocusHandle,
@@ -338,7 +337,6 @@ impl QuickPanel {
             unlocking: false,
             unlock_task: Task::ready(()),
             locking: false,
-            lock_task: Task::ready(()),
             generator: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
@@ -423,7 +421,6 @@ impl QuickPanel {
     /// Forgets the account shown, which locked or gave its place to another.
     fn forget_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.unlock_task = Task::ready(());
-        self.lock_task = Task::ready(());
         self.unlocking = false;
         self.locking = false;
         self.pointed = None;
@@ -819,21 +816,35 @@ impl QuickPanel {
             return;
         };
         self.locking = true;
-        let locked = account.clone();
-        self.lock_task = backend::request(
-            cx,
-            move |backend| backend.lock(&account),
-            move |this, result, cx| {
-                this.locking = false;
-                match result {
-                    Ok(()) => {
-                        vault_cache::clear_account(&locked, cx);
-                        accounts::refresh(cx);
-                    }
-                    Err(error) => this.say(backend::describe(&error), cx),
+        let owner = self.account.clone().expect("unlocked panel account");
+        let work = backend::call(cx, move |backend| backend.lock(&account));
+        let panel = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = work.await;
+            cx.update(|cx| {
+                if result.is_ok() {
+                    clipboard::account_closed(&owner.id, cx);
+                    vault_cache::clear_account(&owner.id, cx);
+                    accounts::refresh(cx);
                 }
-            },
-        );
+                panel
+                    .update(cx, |panel, cx| {
+                        if panel
+                            .account
+                            .as_ref()
+                            .is_some_and(|current| accounts::same_unlocked_profile(&owner, current))
+                        {
+                            panel.locking = false;
+                            if let Err(error) = result {
+                                panel.say(backend::describe(&error), cx);
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            });
+        })
+        .detach();
     }
 
     /// Unlocks with Touch ID, once at a time; the spinner keeps going until

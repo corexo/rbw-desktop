@@ -97,6 +97,8 @@ impl Across {
     }
 }
 
+pub(super) const PROTECTED_OPEN_NOTICE: &str = "Confirmation required. Switch to this account using the account menu, then select the entry in its vault.";
+
 impl VaultView {
     #[cfg(all(test, feature = "headless-tests"))]
     pub(crate) fn select_test_result(
@@ -203,16 +205,62 @@ impl VaultView {
         self.across.as_ref()?.selected_row()
     }
 
-    pub(crate) fn open_selected_across(&mut self, cx: &mut Context<Self>) {
-        if let Some(row) = self.selected_across_row() {
-            self.open_across(row, cx);
+    pub(crate) fn open_selected_across(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.selected_across_row().cloned() {
+            self.open_across(&row, window, cx);
         }
     }
 
-    fn open_across(&self, row: &search_index::SearchRow, cx: &mut Context<Self>) {
-        if let Some(request) = row.open_request(Accounts::global(cx).read(cx).list()) {
-            cx.emit(request);
-        }
+    fn open_across(
+        &mut self,
+        row: &search_index::SearchRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self
+            .accounts
+            .iter()
+            .find(|owner| owner.id == row.account)
+            .cloned()
+        else {
+            return;
+        };
+        let row = row.clone();
+        let expected = owner.clone();
+        let requested_item = row.item.summary.id.clone();
+        self.menu_task = backend::request_in(
+            window,
+            cx,
+            move |backend| {
+                crate::accounts::read_from_unlocked_profile(backend, &expected, |id| {
+                    backend
+                        .items(id)?
+                        .into_iter()
+                        .find(|item| item.id == requested_item)
+                        .map(|item| item.reprompt)
+                        .ok_or(rbw_desktop_core::Error::NotFound)
+                })
+            },
+            move |this, result, window, cx| {
+                if this.across.is_none() || !crate::accounts::is_unlocked_profile(&owner, cx) {
+                    return;
+                }
+                match result {
+                    Ok(false) => {
+                        if let Some(request) =
+                            row.open_request(Accounts::global(cx).read(cx).list())
+                        {
+                            cx.emit(request);
+                        }
+                    }
+                    Ok(true) => crate::alerts::toast(PROTECTED_OPEN_NOTICE, window, cx),
+                    Err(error) => {
+                        crate::accounts::refresh(cx);
+                        this.show_error(&error, cx);
+                    }
+                }
+            },
+        );
     }
 
     pub(super) fn render_across(
@@ -302,9 +350,9 @@ impl VaultView {
                                 Some(pos) == across.selected,
                             )
                             .accessibility_label(accessible)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.open_across(&target, cx)),
-                            );
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| this.open_across(&target, window, cx),
+                            ));
                             let code = item.has_code.then(|| {
                                 super::across_code::copy_button(row, account, &name, pos, cx)
                             });
