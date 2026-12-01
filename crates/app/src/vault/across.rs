@@ -240,12 +240,27 @@ impl VaultView {
     }
 
     #[cfg(all(target_os = "macos", feature = "native-autofill"))]
-    pub(crate) fn clear_autofill(&mut self, expires: Instant, cx: &mut Context<Self>) {
+    fn clear_autofill(&mut self, expires: Instant, cx: &mut Context<Self>) -> bool {
         if let Some(across) = &mut self.across
             && across.autofill == Some(expires)
         {
             across.autofill = None;
             self.filter_across(cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    pub(crate) fn finish_autofill(
+        &mut self,
+        expires: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.clear_autofill(expires, cx) {
+            self.find(&super::Find, window, cx);
         }
     }
 

@@ -4,6 +4,7 @@
 //! reaches them through [`confirm`] and [`toast`].
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Global, IntoElement,
@@ -17,6 +18,7 @@ pub struct Alerts {
     focus_return: Option<FocusHandle>,
     toast: ToastSlot,
     _dialog_events: Option<Subscription>,
+    dialog_tag: Option<Instant>,
 }
 
 /// Each window's alerts.
@@ -33,6 +35,7 @@ impl Alerts {
             focus_return: None,
             toast: ToastSlot::default(),
             _dialog_events: None,
+            dialog_tag: None,
         });
         let by_window = &mut cx.default_global::<ByWindow>().0;
         by_window.retain(|_, alerts| alerts.upgrade().is_some());
@@ -49,6 +52,7 @@ impl Alerts {
 
     /// Takes the alert away, such as with the screen it was about.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.dialog_tag = None;
         self.slot.dismiss();
         cx.notify();
     }
@@ -56,15 +60,18 @@ impl Alerts {
     fn confirm(
         &mut self,
         confirmation: Confirmation,
+        tag: Option<Instant>,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(ConfirmEvent, &mut Window, &mut App) + 'static,
     ) {
         let dialog = cx.new(|cx| ConfirmDialog::new(confirmation, cx));
+        self.dialog_tag = tag;
         let mut then = Some(then);
         self._dialog_events =
             Some(
                 cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
+                    this.dialog_tag = None;
                     this.slot.dismiss();
                     if let Some(focus) = this.focus_return.take() {
                         window.focus(&focus, cx);
@@ -102,27 +109,75 @@ pub fn confirm(
     cx: &mut App,
     then: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
-    confirm_with_result(confirmation, window, cx, move |outcome, window, cx| {
-        if outcome == ConfirmEvent::Confirmed {
-            then(window, cx);
+    present_confirmation(
+        confirmation,
+        None,
+        window,
+        cx,
+        |_| true,
+        move |outcome, window, cx| {
+            if outcome == ConfirmEvent::Confirmed {
+                then(window, cx);
+            }
+        },
+    );
+}
+
+/// Reports the user's choice and lets the originating request dismiss it.
+#[cfg(all(target_os = "macos", feature = "native-autofill"))]
+pub fn confirm_preview(
+    confirmation: Confirmation,
+    tag: Instant,
+    window: &mut Window,
+    cx: &mut App,
+    ready: impl FnOnce(&App) -> bool + 'static,
+    then: impl FnOnce(ConfirmEvent, &mut Window, &mut App) + 'static,
+) {
+    present_confirmation(confirmation, Some(tag), window, cx, ready, then);
+}
+
+fn present_confirmation(
+    confirmation: Confirmation,
+    tag: Option<Instant>,
+    window: &mut Window,
+    cx: &mut App,
+    ready: impl FnOnce(&App) -> bool + 'static,
+    then: impl FnOnce(ConfirmEvent, &mut Window, &mut App) + 'static,
+) {
+    window.defer(cx, move |window, cx| {
+        if ready(cx)
+            && let Some(alerts) = Alerts::of(window, cx)
+        {
+            alerts.update(cx, |alerts, cx| {
+                alerts.confirm(confirmation, tag, window, cx, then)
+            });
         }
     });
 }
 
-/// Reports the user's confirmation or cancellation after the dialog closes.
-pub fn confirm_with_result(
-    confirmation: Confirmation,
-    window: &mut Window,
-    cx: &mut App,
-    then: impl FnOnce(ConfirmEvent, &mut Window, &mut App) + 'static,
-) {
-    window.defer(cx, move |window, cx| {
-        if let Some(alerts) = Alerts::of(window, cx) {
-            alerts.update(cx, |alerts, cx| {
-                alerts.confirm(confirmation, window, cx, then)
-            });
-        }
-    });
+#[cfg(all(target_os = "macos", feature = "native-autofill"))]
+pub fn dismiss_preview(tag: Instant, window: &mut Window, cx: &mut App) {
+    if let Some(alerts) = Alerts::of(window, cx) {
+        alerts.update(cx, |alerts, cx| {
+            if alerts.dialog_tag == Some(tag) {
+                alerts._dialog_events = None;
+                alerts.dismiss(cx);
+                if let Some(focus) = alerts.focus_return.take() {
+                    window.focus(&focus, cx);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "macos",
+    feature = "native-autofill",
+    feature = "headless-tests"
+))]
+pub(crate) fn preview_is_open(tag: Instant, window: &Window, cx: &App) -> bool {
+    Alerts::of(window, cx).is_some_and(|alerts| alerts.read(cx).dialog_tag == Some(tag))
 }
 
 /// Says briefly at the bottom of the window that something happened, such

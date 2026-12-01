@@ -531,9 +531,15 @@ impl MainWindow {
     }
 
     #[cfg(all(target_os = "macos", feature = "native-autofill"))]
-    pub fn clear_autofill(&mut self, expires: std::time::Instant, cx: &mut Context<Self>) {
+    pub fn clear_autofill(
+        &mut self,
+        expires: std::time::Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        alerts::dismiss_preview(expires, window, cx);
         if let Screen::Vault(view) = &self.screen {
-            view.update(cx, |vault, cx| vault.clear_autofill(expires, cx));
+            view.update(cx, |vault, cx| vault.finish_autofill(expires, window, cx));
         }
     }
 
@@ -788,6 +794,49 @@ mod tests {
         let main = main.unwrap();
         cx.run_until_parked();
         (main, cx)
+    }
+
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    #[test]
+    fn ending_the_preview_closes_its_open_dialog_and_restores_search_focus() {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        let id = fake.accounts().unwrap()[0].id.clone();
+        fake.unlock_now(&id);
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        let tag = std::time::Instant::now();
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(id, window, cx);
+                main.show_autofill(tag, window, cx);
+                window.focus(&main.focus, cx);
+            });
+            alerts::confirm_preview(
+                rbw_desktop_ui::Confirmation {
+                    title: "Synthetic preview".into(),
+                    message: "No credentials".into(),
+                    confirm: "Prepare Target Check".into(),
+                    destructive: false,
+                },
+                tag,
+                window,
+                cx,
+                |_| true,
+                |_, _, _| panic!("the expired dialog must not complete"),
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(alerts::preview_is_open(tag, window, cx));
+            main.update(cx, |main, cx| main.clear_autofill(tag, window, cx));
+            assert!(!alerts::preview_is_open(tag, window, cx));
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected vault");
+            };
+            use gpui::Focusable;
+
+            assert!(vault.read(cx).focus_handle(cx).is_focused(window));
+        });
     }
 
     #[test]

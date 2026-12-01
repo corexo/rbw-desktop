@@ -94,6 +94,7 @@ impl NativeField {
         if !element(&app, "AXFocusedWindow").is_some_and(|active| active == window)
             || !element(&app, "AXFocusedUIElement").is_some_and(|active| active == field)
             || running_target().as_ref() != Some(&process)
+            || !peer_unchanged(&peer, window_peer(&window).as_deref())
             || Instant::now() >= budget
         {
             return Err(TargetError::Unsupported);
@@ -298,6 +299,10 @@ fn set_timeout(element: &CFType) -> Option<()> {
 fn bounded_string(element: &CFType, name: &str, max_chars: isize) -> Option<String> {
     let value = attribute(element, name)?.downcast::<CFString>()?;
     (value.char_len() <= max_chars).then(|| value.to_string())
+}
+
+fn peer_unchanged(expected: &str, observed: Option<&str>) -> bool {
+    observed == Some(expected)
 }
 
 fn window_peer(window: &CFType) -> Option<String> {
@@ -560,7 +565,8 @@ unsafe extern "C" fn handle_hotkey(_: EventRef, event: EventRef, data: *mut c_vo
 #[cfg(test)]
 mod tests {
     use super::{
-        Focus, RunningTarget, TargetError, Worker, supported_app, validate_focus, visible_peer,
+        Focus, RunningTarget, TargetError, Worker, peer_unchanged, supported_app, validate_focus,
+        visible_peer,
     };
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -728,6 +734,16 @@ mod tests {
         locked.recv_timeout(Duration::from_secs(5)).unwrap();
         locking.join().unwrap();
         assert_eq!(backend.account(&id).unwrap().state, LockState::Locked);
+    }
+
+    #[test]
+    fn rejects_a_changed_peer_even_if_focus_references_are_the_same() {
+        let saved = fixture(10, 20, 30, 40);
+        let recaptured = fixture(10, 20, 30, 40);
+        assert!(validate_focus(&saved, &recaptured).is_ok());
+        assert!(!peer_unchanged(&saved.peer, Some("replaced.test:5900")));
+        assert!(!peer_unchanged(&saved.peer, None));
+        assert!(peer_unchanged(&saved.peer, Some(&recaptured.peer)));
     }
 
     #[test]

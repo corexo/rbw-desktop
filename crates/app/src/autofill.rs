@@ -527,8 +527,8 @@ pub fn cancel(expires: Instant, cx: &mut App) {
 fn clear_chooser(expires: Instant, cx: &mut App) {
     if let Some((handle, main)) = window::find_window::<window::MainWindow>(cx) {
         handle
-            .update(cx, |_, _, cx| {
-                main.update(cx, |main, cx| main.clear_autofill(expires, cx));
+            .update(cx, |_, window, cx| {
+                main.update(cx, |main, cx| main.clear_autofill(expires, window, cx));
             })
             .ok();
     }
@@ -584,7 +584,7 @@ pub fn choose(
     {
         return;
     }
-    alerts::confirm_with_result(
+    alerts::confirm_preview(
         Confirmation {
             title: format!("Preview Autofill in {target}?").into(),
             message: format!(
@@ -595,8 +595,14 @@ pub fn choose(
             confirm: "Prepare Target Check".into(),
             destructive: false,
         },
+        expires,
         window,
         cx,
+        move |cx| {
+            cx.try_global::<Autofill>()
+                .and_then(|state| state.pending.as_ref())
+                .is_some_and(|pending| pending.expires == expires && Instant::now() < expires)
+        },
         move |outcome, window, cx| {
             let state = cx.global_mut::<Autofill>();
             match dialog_closed(
