@@ -185,14 +185,39 @@ impl VaultView {
         if !self.folders.is_empty() {
             rows.push(section_label("Folders", cx).into_any_element());
         }
-        for folder in &self.folders {
+        for (index, folder) in self.folders.iter().enumerate() {
             let filter = Filter::Folder(folder.id.clone());
-            rows.push(row(
-                IconName::Folder,
-                folder.name.clone().into(),
-                filter,
-                cx,
-            ));
+            let entry = row(IconName::Folder, folder.name.clone().into(), filter, cx);
+            if crate::backend::supports_account_copy(cx) {
+                let owner = self.account.clone();
+                let source = super::transfer::Source::Folder(folder.clone());
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(entry))
+                        .child(
+                            button(("copy-folder-to-account", index))
+                                .icon(IconName::Copy)
+                                .style(ButtonStyle::Flat)
+                                .accessibility_label(format!(
+                                    "Copy or move folder {} to another account",
+                                    folder.name
+                                ))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.choose_transfer_destination(
+                                        owner.clone(),
+                                        source.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            } else {
+                rows.push(entry);
+            }
         }
         // Where the items no folder holds are, once there are folders.
         if !self.folders.is_empty() && self.holds.unfiled {

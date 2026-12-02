@@ -4,6 +4,7 @@
 //! for as long as the backend lives.
 
 mod demo;
+mod transfer;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -42,6 +43,7 @@ pub enum Operation {
     DeleteItem,
     SetFavorite,
     MoveItem,
+    TransferBetweenAccounts,
     Folders,
     CreateFolder,
     VerificationCode,
@@ -276,6 +278,7 @@ impl FakeBackend {
     pub fn add_logins(&self, account: &AccountId, count: usize) {
         if let Ok(account) = self.state().account_mut(account) {
             account.items.extend(demo::many_logins(count));
+            account.mark_changed();
         }
     }
 
@@ -388,6 +391,16 @@ impl State {
 }
 
 impl FakeAccount {
+    // The public demo snapshot doubles as its change token, even when the
+    // system clock steps backwards or two writes share a clock tick.
+    fn mark_changed(&mut self) {
+        let now = SystemTime::now();
+        self.last_sync = Some(match self.last_sync {
+            Some(previous) if previous >= now => previous + Duration::from_nanos(1),
+            _ => now,
+        });
+    }
+
     fn public(&self, touch_id: bool) -> Account {
         Account {
             id: self.id.clone(),
@@ -505,7 +518,7 @@ impl FakeAccount {
         self.state = LockState::Unlocked;
         self.touch_id_ready = true;
         self.last_use = Instant::now();
-        self.last_sync = Some(SystemTime::now());
+        self.mark_changed();
         Ok(())
     }
 
@@ -653,6 +666,33 @@ fn generate(options: &GeneratorOptions) -> Result<Secret> {
 }
 
 impl Backend for FakeBackend {
+    fn supports_account_copy(&self) -> bool {
+        true
+    }
+
+    fn transfer_item_between_accounts(
+        &self,
+        mode: crate::TransferMode,
+        source: &Account,
+        item: &ItemId,
+        destination: &Account,
+        folder: Option<&FolderId>,
+    ) -> Result<ItemSummary> {
+        self.online(Operation::TransferBetweenAccounts)?
+            .transfer_item(mode, source, item, destination, folder)
+    }
+
+    fn transfer_folder_between_accounts(
+        &self,
+        mode: crate::TransferMode,
+        source: &Account,
+        folder: &FolderId,
+        destination: &Account,
+    ) -> Result<Folder> {
+        self.online(Operation::TransferBetweenAccounts)?
+            .transfer_folder(mode, source, folder, destination)
+    }
+
     fn accounts(&self) -> Result<Vec<Account>> {
         let state = self.call(Operation::Accounts)?;
         Ok(state
@@ -795,7 +835,9 @@ impl Backend for FakeBackend {
     }
 
     fn sync(&self, account: &AccountId) -> Result<()> {
-        self.online(Operation::Sync)?.unlocked(account)?.last_sync = Some(SystemTime::now());
+        self.online(Operation::Sync)?
+            .unlocked(account)?
+            .mark_changed();
         Ok(())
     }
 
@@ -838,7 +880,7 @@ impl Backend for FakeBackend {
         account.modified.insert(item.id.clone(), SystemTime::now());
         let summary = summary(&item, account.modified(&item.id));
         account.items.push(item);
-        account.last_sync = Some(SystemTime::now());
+        account.mark_changed();
         Ok(summary)
     }
 
@@ -861,7 +903,7 @@ impl Backend for FakeBackend {
         account.modified.insert(id.clone(), SystemTime::now());
         let modified = account.modified(&id);
         let summary = summary(account.item_mut(&id)?, modified);
-        account.last_sync = Some(SystemTime::now());
+        account.mark_changed();
         Ok(summary)
     }
 
@@ -870,7 +912,7 @@ impl Backend for FakeBackend {
         let account = state.unlocked(account)?;
         account.editable_item_mut(item)?;
         account.items.retain(|known| known.id != *item);
-        account.last_sync = Some(SystemTime::now());
+        account.mark_changed();
         Ok(())
     }
 
@@ -878,7 +920,7 @@ impl Backend for FakeBackend {
         let mut state = self.online(Operation::SetFavorite)?;
         let account = state.unlocked(account)?;
         account.item_mut(item)?.favorite = favorite;
-        account.last_sync = Some(SystemTime::now());
+        account.mark_changed();
         Ok(())
     }
 
@@ -896,7 +938,7 @@ impl Backend for FakeBackend {
             return Err(Error::NotFound);
         }
         account.item_mut(item)?.data.folder = folder.cloned();
-        account.last_sync = Some(SystemTime::now());
+        account.mark_changed();
         Ok(())
     }
 
@@ -921,7 +963,7 @@ impl Backend for FakeBackend {
             name: name.to_string(),
         };
         account.folders.push(folder.clone());
-        account.last_sync = Some(SystemTime::now());
+        account.mark_changed();
         Ok(folder)
     }
 

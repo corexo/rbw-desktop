@@ -41,6 +41,10 @@ pub enum Error {
     AccountNotFound,
     #[error("an account for this email and server exists: {0}")]
     AccountExists(AccountId),
+    #[error("this backend cannot transfer complete records between accounts")]
+    TransferUnavailable,
+    #[error("a folder with this name already exists in the destination account")]
+    FolderExists,
     #[error("no such item or folder")]
     NotFound,
     #[error("the item changed on the server; sync and try again")]
