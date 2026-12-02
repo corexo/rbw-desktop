@@ -24,21 +24,68 @@ impl Source {
     }
 }
 
+fn same_owner(expected: &Account, current: &Account) -> bool {
+    expected.id == current.id
+        && expected.email == current.email
+        && expected.server == current.server
+}
+
 fn available(expected: &Account, cx: &App) -> bool {
     Accounts::global(cx)
         .read(cx)
         .get(&expected.id)
         .is_some_and(|current| {
-            current.state == LockState::Unlocked
-                && current.email == expected.email
-                && current.server == expected.server
+            current.state == LockState::Unlocked && same_owner(expected, current)
         })
+}
+
+fn current_source(
+    backend: &dyn rbw_desktop_core::Backend,
+    expected: &Account,
+    source: &Source,
+) -> rbw_desktop_core::Result<(Account, Source)> {
+    let owner = backend.account(&expected.id)?;
+    if owner.state != LockState::Unlocked || !same_owner(expected, &owner) {
+        return Err(Error::Conflict);
+    }
+    let source = match source {
+        Source::Item(id, _) => {
+            let item = backend
+                .items(&owner.id)?
+                .into_iter()
+                .find(|item| item.id == *id)
+                .ok_or(Error::NotFound)?;
+            if !item.editable || item.organization.is_some() {
+                return Err(Error::ReadOnly);
+            }
+            if item.reprompt {
+                return Err(Error::RepromptRequired);
+            }
+            Source::Item(item.id, item.name)
+        }
+        Source::Folder(folder) => Source::Folder(
+            backend
+                .folders(&owner.id)?
+                .into_iter()
+                .find(|f| f.id == folder.id)
+                .ok_or(Error::NotFound)?,
+        ),
+    };
+    let current = backend.account(&owner.id)?;
+    if !same_owner(&owner, &current)
+        || current.state != LockState::Unlocked
+        || owner.last_sync != current.last_sync
+    {
+        return Err(Error::Conflict);
+    }
+    Ok((current, source))
 }
 
 struct Closed;
 struct TransferForm {
     owner: Account,
     source: Source,
+    source_ready: bool,
     candidates: Vec<Account>,
     mode_choice: Entity<Select>,
     account_choice: Entity<Select>,
@@ -81,17 +128,11 @@ impl VaultView {
 
 impl TransferForm {
     fn new(owner: Account, source: Source, accounts: &[Account], cx: &mut Context<Self>) -> Self {
-        let candidates: Vec<_> = accounts
-            .iter()
-            .filter(|a| a.id != owner.id && a.state == LockState::Unlocked)
-            .cloned()
-            .collect();
-        let labels = std::iter::once("Choose an account".to_owned())
-            .chain(candidates.iter().map(|a| account_label(a, accounts)));
         let mode_choice = cx.new(|cx| Select::new("Operation", ["Copy", "Move"], 0, cx));
         cx.subscribe(&mode_choice, |_, _, _: &Selected, cx| cx.notify())
             .detach();
-        let account_choice = cx.new(|cx| Select::new("Destination account", labels, 0, cx));
+        let account_choice =
+            cx.new(|cx| Select::new("Destination account", ["Choose an account"], 0, cx));
         let folder_choice =
             cx.new(|cx| Select::new("Destination folder", ["Choose a folder"], 0, cx));
         cx.subscribe(&account_choice, |form, _, _: &Selected, cx| {
@@ -100,12 +141,35 @@ impl TransferForm {
         .detach();
         cx.subscribe(&folder_choice, |_, _, _: &Selected, cx| cx.notify())
             .detach();
-        cx.observe(&Accounts::global(cx), |_, _, cx| cx.notify())
-            .detach();
-        Self {
+        cx.observe(&Accounts::global(cx), |form, accounts, cx| {
+            let known = accounts.read(cx).list().to_vec();
+            form.update_candidates(&known, cx);
+            cx.notify();
+        })
+        .detach();
+        let requested_owner = owner.clone();
+        let requested_source = source.clone();
+        backend::request(
+            cx,
+            move |backend| current_source(backend, &requested_owner, &requested_source),
+            |form, result, cx| {
+                match result {
+                    Ok((owner, source)) => {
+                        form.owner = owner;
+                        form.source = source;
+                        form.source_ready = true;
+                    }
+                    Err(error) => form.message = Some(backend::describe(&error)),
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        let mut form = Self {
             owner,
             source,
-            candidates,
+            source_ready: false,
+            candidates: Vec::new(),
             mode_choice,
             account_choice,
             folder_choice,
@@ -115,6 +179,41 @@ impl TransferForm {
             completed: false,
             message: None,
             focus: cx.focus_handle(),
+        };
+        form.update_candidates(accounts, cx);
+        form
+    }
+
+    fn update_candidates(&mut self, accounts: &[Account], cx: &mut Context<Self>) {
+        if self.busy || self.completed {
+            return;
+        }
+        let candidates: Vec<_> = accounts
+            .iter()
+            .filter(|a| a.id != self.owner.id && a.state == LockState::Unlocked)
+            .cloned()
+            .collect();
+        if self.candidates.len() == candidates.len()
+            && self
+                .candidates
+                .iter()
+                .zip(&candidates)
+                .all(|(a, b)| same_owner(a, b))
+        {
+            return;
+        }
+        let previous = self.destination(cx).cloned();
+        let selected = previous
+            .as_ref()
+            .and_then(|old| candidates.iter().position(|a| same_owner(old, a)))
+            .map_or(0, |i| i + 1);
+        let labels = std::iter::once("Choose an account".to_owned())
+            .chain(candidates.iter().map(|a| account_label(a, accounts)));
+        self.account_choice
+            .update(cx, |choice, cx| choice.set_options(labels, selected, cx));
+        self.candidates = candidates;
+        if previous.is_some() && selected == 0 {
+            self.choose_account(cx);
         }
     }
 
@@ -185,7 +284,12 @@ impl TransferForm {
         let Some(folder) = self.folder(cx) else {
             return;
         };
-        if self.busy || self.completed || !available(&self.owner, cx) || !available(&target, cx) {
+        if !self.source_ready
+            || self.busy
+            || self.completed
+            || !available(&self.owner, cx)
+            || !available(&target, cx)
+        {
             return;
         }
         self.busy = true;
@@ -261,14 +365,17 @@ impl Render for TransferForm {
                         Source::Folder(_) => "Transfer folder",
                     }),
             );
-        if !owner_valid {
-            return content
-                .child("The source account is no longer available.")
-                .child(
-                    button("close-copy")
-                        .label("Close")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Closed))),
-                );
+        if !owner_valid || !self.source_ready {
+            let problem = if owner_valid {
+                self.message.unwrap_or("Loading source…")
+            } else {
+                "The source account is no longer available."
+            };
+            return content.child(problem).child(
+                button("close-copy")
+                    .label("Close")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Closed))),
+            );
         }
         content = content
             .child(format!("From {source_label}"))
@@ -362,8 +469,13 @@ mod tests {
         let mut data = ItemData::new(ItemKind::SecureNote);
         data.name = "Transfer test".into();
         let item = fake.create_item(&accounts[1], &data).unwrap();
-        let known = fake.accounts().unwrap();
         let owner = fake.account(&accounts[1]).unwrap();
+        // The sidebar still holds the pre-edit account revision.
+        let mut edit = fake.item(&accounts[1], &item.id).unwrap().data;
+        edit.name = "Edited before opening".into();
+        fake.edit_item(&accounts[1], &item.id, &edit).unwrap();
+        fake.lock(&accounts[2]).unwrap();
+        let known = fake.accounts().unwrap();
         let mut test = gpui::TestAppContext::single();
         test.update(|cx| {
             rbw_desktop_ui::init(cx);
@@ -391,6 +503,22 @@ mod tests {
         cx.update(|_, cx| {
             let view = form.read(cx);
             assert!(view.destination(cx).is_none());
+            assert_eq!(view.source.name(), "Edited before opening");
+            assert_eq!(
+                view.owner.last_sync,
+                fake.account(&accounts[1]).unwrap().last_sync
+            );
+            assert_eq!(view.candidates.len(), 1);
+            let choice = view.account_choice.clone();
+            select(choice, 1, cx);
+        });
+        fake.unlock_now(&accounts[2]);
+        cx.update(|_, cx| crate::accounts::refresh(cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = form.read(cx);
+            assert_eq!(view.candidates.len(), 2);
+            assert_eq!(view.destination(cx).unwrap().id, accounts[0]);
             let mode = view.mode_choice.clone();
             let account = view.account_choice.clone();
             let target = view
