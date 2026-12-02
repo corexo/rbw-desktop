@@ -8,6 +8,7 @@ mod list;
 pub(crate) mod search_index;
 mod sidebar;
 mod totp;
+mod transfer;
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
@@ -1402,21 +1403,30 @@ impl Render for VaultView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.render_sidebar(window, cx);
         if self.across.is_some() {
+            let sheet = self.sheet.render(px(480.), window, cx);
             return div()
-                .key_context(CONTEXT)
-                .on_action(cx.listener(Self::find))
-                .on_action(cx.listener(Self::clear_search))
-                .on_action(cx.listener(Self::sync))
-                .on_action(cx.listener(Self::lock))
-                .on_action(cx.listener(Self::show_generator))
-                .on_action(
-                    cx.listener(|this, _: &SelectPrevious, _, cx| this.step_across(false, cx)),
-                )
-                .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step_across(true, cx)))
+                .relative()
                 .size_full()
-                .flex()
-                .child(sidebar)
-                .child(self.render_across(window, cx));
+                .child(
+                    div()
+                        .key_context(CONTEXT)
+                        .on_action(cx.listener(Self::find))
+                        .on_action(cx.listener(Self::clear_search))
+                        .on_action(cx.listener(Self::sync))
+                        .on_action(cx.listener(Self::lock))
+                        .on_action(cx.listener(Self::show_generator))
+                        .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
+                            this.step_across(false, cx)
+                        }))
+                        .on_action(
+                            cx.listener(|this, _: &SelectNext, _, cx| this.step_across(true, cx)),
+                        )
+                        .size_full()
+                        .flex()
+                        .child(sidebar)
+                        .child(self.render_across(window, cx)),
+                )
+                .children(sheet);
         }
         // Put back, the list's edge settles where it starts.
         let held = self.dragged_share.is_some();

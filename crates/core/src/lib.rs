@@ -46,7 +46,43 @@ pub use secret::Secret;
 pub use settings::{Preferences, SortOrder, WindowPlace};
 pub use ssh::{SshAgentStatus, SshKeySummary, SshService, SshUses};
 
+/// What to do with the source after a verified cross-account transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferMode {
+    Copy,
+    Move,
+}
+
 pub trait Backend: Send + Sync {
+    /// True only when the backend can transfer every supported record without
+    /// dropping metadata that its ordinary item view does not expose.
+    fn supports_account_copy(&self) -> bool {
+        false
+    }
+
+    /// Transfers the complete private item into the selected destination folder.
+    fn transfer_item_between_accounts(
+        &self,
+        _mode: TransferMode,
+        _source: &Account,
+        _item: &ItemId,
+        _destination: &Account,
+        _folder: Option<&FolderId>,
+    ) -> Result<ItemSummary> {
+        Err(Error::TransferUnavailable)
+    }
+
+    /// Transfers the folder and its directly assigned items under their original names.
+    fn transfer_folder_between_accounts(
+        &self,
+        _mode: TransferMode,
+        _source: &Account,
+        _folder: &FolderId,
+        _destination: &Account,
+    ) -> Result<Folder> {
+        Err(Error::TransferUnavailable)
+    }
+
     /// Every account on this computer, signed in or not.
     fn accounts(&self) -> Result<Vec<Account>>;
 

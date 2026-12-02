@@ -257,16 +257,47 @@ impl VaultView {
                             let target = row.clone();
                             let open =
                                 cx.listener(move |view, _, _, cx| view.open_across(&target, cx));
-                            Some(
-                                list_row(
-                                    ("all-accounts-result", pos),
-                                    item.name.clone(),
-                                    Some(subtitle.into()),
-                                    Some(pos) == across.selected,
-                                )
-                                .accessibility_label(accessible)
-                                .on_click(open),
+                            let entry = list_row(
+                                ("all-accounts-result", pos),
+                                item.name.clone(),
+                                Some(subtitle.into()),
+                                Some(pos) == across.selected,
                             )
+                            .accessibility_label(accessible)
+                            .on_click(open);
+                            let mut result = div()
+                                .flex()
+                                .items_center()
+                                .child(div().flex_1().min_w_0().child(entry));
+                            if backend::supports_account_copy(cx)
+                                && item.editable
+                                && item.organization.is_none()
+                                && !item.reprompt
+                            {
+                                let owner = account.clone();
+                                let source = super::transfer::Source::Item(
+                                    item.id.clone(),
+                                    item.name.clone(),
+                                );
+                                result = result.child(
+                                    rbw_desktop_ui::button(("copy-between-accounts", pos))
+                                        .icon(rbw_desktop_ui::IconName::Copy)
+                                        .style(rbw_desktop_ui::ButtonStyle::Flat)
+                                        .accessibility_label(format!(
+                                            "Copy or move {} from {} to another account",
+                                            item.name, name
+                                        ))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.choose_transfer_destination(
+                                                owner.clone(),
+                                                source.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        })),
+                                );
+                            }
+                            Some(result)
                         })
                         .collect()
                 }),
@@ -297,7 +328,7 @@ impl VaultView {
     }
 }
 
-fn account_label(account: &Account, accounts: &[Account]) -> String {
+pub(super) fn account_label(account: &Account, accounts: &[Account]) -> String {
     let name = accounts::name(account);
     let server = accounts::server_name(&account.server);
     let ambiguous = accounts.iter().any(|other| {
