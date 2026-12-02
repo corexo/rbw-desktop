@@ -15,9 +15,9 @@ use rand::seq::IndexedRandom as _;
 
 use crate::{
     Account, AccountId, AccountSettings, Backend, CommandLineTool, Error, Folder, FolderId,
-    GeneratorOptions, IconFormat, Item, ItemContent, ItemData, ItemId, ItemSummary, LockState,
-    LoginCode, OtherRbw, Preferences, Result, Secret, Server, SshAgentStatus, SshKeySummary,
-    SshService, SshUses, ToolState, TwoStepMethod, VerificationCode, WebsiteIcon, icon, ssh,
+    GeneratorOptions, Item, ItemContent, ItemData, ItemId, ItemSummary, LockState, LoginCode,
+    OtherRbw, Preferences, Result, Secret, Server, SshAgentStatus, SshKeySummary, SshService,
+    SshUses, ToolState, TwoStepMethod, VerificationCode, WebsiteIcon, icon, ssh,
 };
 
 /// A call to the backend, to make that one fail or wait.
@@ -596,10 +596,7 @@ fn demo_icon(host: &str) -> Option<WebsiteIcon> {
         "mail.studio.example" => include_bytes!("fake/icons/studio-mail.png"),
         _ => return None,
     };
-    Some(WebsiteIcon {
-        format: IconFormat::Png,
-        bytes: bytes.into(),
-    })
+    WebsiteIcon::from_server(bytes)
 }
 
 // As rbw does: a password that must hold each class is drawn again until

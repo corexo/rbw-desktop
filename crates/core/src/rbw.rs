@@ -31,9 +31,6 @@ use crate::{
 /// How many recently used items each account keeps.
 const RECENT: usize = 20;
 
-/// The rbw-ng release with everything this backend uses.
-pub const REQUIRED_RBW: &str = "1.19.0";
-
 pub struct RbwBackend {
     rbw: Rbw,
     home: PathBuf,
@@ -58,7 +55,7 @@ const ICONS_OFF: u8 = 1;
 const ICONS_ON: u8 = 2;
 
 impl RbwBackend {
-    /// Finds an `rbw` that is [`REQUIRED_RBW`] or later: the one in
+    /// Finds an `rbw` that is [`crate::REQUIRED_RBW`] or later: the one in
     /// [`RBW_ENV`], else the one bundled with this program, else, for a
     /// build without one, the one on `PATH`.
     pub fn new() -> Result<Self> {

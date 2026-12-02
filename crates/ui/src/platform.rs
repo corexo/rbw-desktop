@@ -10,9 +10,9 @@ pub const LOOK: Look = Look::MacOs;
 #[cfg(not(target_os = "macos"))]
 pub const LOOK: Look = Look::Gnome;
 
-/// The UI and monospace font families. A Mac uses its system font.
+/// The UI and monospace font families. Windows and macOS use system fonts.
 ///
-/// Elsewhere the UI font is the bundled Inter. GNOME's own Adwaita Sans is
+/// On Linux the UI font is the bundled Inter. GNOME's own Adwaita Sans is
 /// derived from Inter, but it ships as a variable font, and GPUI's Linux text
 /// system draws variable fonts at their default weight only: no medium, no
 /// bold. Static Inter draws the same letters with working weights. Inter also
@@ -20,6 +20,9 @@ pub const LOOK: Look = Look::Gnome;
 pub fn fonts(cx: &App) -> (SharedString, SharedString) {
     if cfg!(target_os = "macos") {
         return (".SystemUIFont".into(), "Menlo".into());
+    }
+    if cfg!(target_os = "windows") {
+        return ("Segoe UI".into(), "Consolas".into());
     }
     let installed = cx.text_system().all_font_names();
     let mono = ["Adwaita Mono", "DejaVu Sans Mono", "Liberation Mono"]
@@ -29,8 +32,8 @@ pub fn fonts(cx: &App) -> (SharedString, SharedString) {
     ("Inter".into(), mono.into())
 }
 
-/// Registers the fonts the app bundles.
-#[cfg(not(target_os = "macos"))]
+/// Registers the fonts the Linux UI bundles.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn load_fonts(cx: &App) {
     let fonts = [
         include_bytes!("../assets/fonts/Inter-Regular.otf").as_slice(),

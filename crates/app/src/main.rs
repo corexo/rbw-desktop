@@ -10,6 +10,7 @@ mod dock;
 mod frame_stats;
 mod generator;
 mod icons;
+#[cfg(unix)]
 mod instance;
 mod lock;
 mod panel;
@@ -19,6 +20,7 @@ mod reprompt;
 mod settings;
 mod sign_in;
 mod touch_id;
+#[cfg(unix)]
 mod tray;
 mod vault;
 mod vault_cache;
@@ -54,8 +56,8 @@ actions!(
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
-    let demo = demo::words().is_some();
-    let instance = if demo {
+    #[cfg(unix)]
+    let instance = if demo::words().is_some() {
         None
     } else {
         match instance::claim() {
@@ -91,7 +93,11 @@ fn main() {
         // ask it once that update is over.
         cx.on_window_closed(|cx, _| {
             cx.defer(|cx| {
-                if cx.windows().is_empty() && !tray::keeps_app_running(cx) {
+                #[cfg(unix)]
+                let keep_running = tray::keeps_app_running(cx);
+                #[cfg(windows)]
+                let keep_running = false;
+                if cx.windows().is_empty() && !keep_running {
                     cx.quit();
                 } else {
                     dock::follow(cx);
@@ -99,6 +105,7 @@ fn main() {
             });
         })
         .detach();
+        #[cfg(unix)]
         if let Some(instance) = instance {
             instance::listen(instance, cx);
         }
@@ -156,6 +163,7 @@ pub fn start(backend: Arc<dyn Backend>, cx: &mut App) {
     preferences::init(cx);
     vault_cache::init(cx);
     accounts::init(cx);
+    #[cfg(unix)]
     tray::init(cx);
 }
 

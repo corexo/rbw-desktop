@@ -137,7 +137,7 @@ pub fn backend(demo: &str) -> Result<FakeBackend> {
     if wants("slow") {
         fake.set_latency(Duration::from_secs(2));
     }
-    if wants("ssh-unsupported") {
+    if cfg!(windows) || wants("ssh-unsupported") {
         fake.set_ssh_supported(false);
     }
     if wants("ssh-elsewhere") {
