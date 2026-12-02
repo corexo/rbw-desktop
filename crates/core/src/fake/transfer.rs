@@ -6,12 +6,7 @@ use crate::{
 use std::time::SystemTime;
 
 impl State {
-    fn transfer_accounts(
-        &mut self,
-        mode: TransferMode,
-        source: &Account,
-        destination: &Account,
-    ) -> Result<()> {
+    fn transfer_accounts(&mut self, source: &Account, destination: &Account) -> Result<()> {
         if source.id == destination.id
             || (source.server == destination.server
                 && source
@@ -32,9 +27,8 @@ impl State {
             }
         }
         // The confirmation holds the source snapshot. All demo mutations advance
-        // last_sync. A move must not remove content changed since the confirmation.
-        if mode == TransferMode::Move && self.account_mut(&source.id)?.last_sync != source.last_sync
-        {
+        // last_sync. Only the confirmed version may cross the account boundary.
+        if self.account_mut(&source.id)?.last_sync != source.last_sync {
             return Err(Error::Conflict);
         }
         Ok(())
@@ -48,7 +42,7 @@ impl State {
         destination: &Account,
         folder: Option<&FolderId>,
     ) -> Result<ItemSummary> {
-        self.transfer_accounts(mode, source, destination)?;
+        self.transfer_accounts(source, destination)?;
         let item = transferable(self.account_mut(&source.id)?.item_mut(id)?)?;
         let target = self.account_mut(&destination.id)?;
         if let Some(id) = folder
@@ -74,7 +68,7 @@ impl State {
         id: &FolderId,
         destination: &Account,
     ) -> Result<Folder> {
-        self.transfer_accounts(mode, source, destination)?;
+        self.transfer_accounts(source, destination)?;
         let origin = self.account_mut(&source.id)?;
         let name = origin
             .folders
@@ -223,6 +217,57 @@ mod tests {
     }
 
     #[test]
+    fn copying_an_item_rejects_an_edit_after_confirmation() {
+        let backend = FakeBackend::new();
+        let accounts = accounts(&backend);
+        let source = &accounts[0];
+        let destination = &accounts[2];
+        let entry = note(&backend, source, None);
+        let confirmed = backend.account(&source.id).unwrap();
+        let mut edited = backend.item(&source.id, &entry.id).unwrap().data;
+        edited.name = "edited after confirmation".into();
+        backend.edit_item(&source.id, &entry.id, &edited).unwrap();
+
+        assert_eq!(
+            backend.transfer_item_between_accounts(
+                TransferMode::Copy,
+                &confirmed,
+                &entry.id,
+                destination,
+                None
+            ),
+            Err(Error::Conflict)
+        );
+        assert!(backend.items(&destination.id).unwrap().is_empty());
+        assert_eq!(backend.item(&source.id, &entry.id).unwrap().data, edited);
+    }
+
+    #[test]
+    fn copying_a_folder_rejects_a_member_added_after_confirmation() {
+        let backend = FakeBackend::new();
+        let accounts = accounts(&backend);
+        let source = &accounts[0];
+        let destination = &accounts[2];
+        let folder = backend.create_folder(&source.id, "Synthetic").unwrap();
+        note(&backend, source, Some(&folder.id));
+        let confirmed = backend.account(&source.id).unwrap();
+        let added = note(&backend, source, Some(&folder.id));
+
+        assert_eq!(
+            backend.transfer_folder_between_accounts(
+                TransferMode::Copy,
+                &confirmed,
+                &folder.id,
+                destination
+            ),
+            Err(Error::Conflict)
+        );
+        assert!(backend.folders(&destination.id).unwrap().is_empty());
+        assert!(backend.items(&destination.id).unwrap().is_empty());
+        assert!(backend.item(&source.id, &added.id).is_ok());
+    }
+
+    #[test]
     fn folder_move_aborts_before_creating_target_on_error_or_changed_membership() {
         let backend = FakeBackend::new();
         let accounts = accounts(&backend);
@@ -328,10 +373,11 @@ mod tests {
         let source = &accounts[0];
         let destination = &accounts[2];
         let entry = note(&backend, source, None);
+        let snapshot = backend.account(&source.id).unwrap();
         let copy = |target: &Account| {
             backend.transfer_item_between_accounts(
                 TransferMode::Copy,
-                source,
+                &snapshot,
                 &entry.id,
                 target,
                 None,
