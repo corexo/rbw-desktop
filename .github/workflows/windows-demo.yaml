@@ -34,13 +34,15 @@ jobs:
           path: rbw-desktop
           persist-credentials: false
       - uses: ./rbw-desktop/.github/actions/setup
+      # A debug build compiles its shaders at run time from the build host's
+      # cargo registry, so it opens no window anywhere else: ship release.
       - name: Build native demo
-        run: cargo build --locked --target x86_64-pc-windows-msvc -p rbw-desktop
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p rbw-desktop
       - name: Test native build with synthetic vaults
         run: cargo test --locked --target x86_64-pc-windows-msvc --workspace --features headless-tests
       - uses: actions/upload-artifact@v7
         with:
           name: Fastwarden-Windows-x64-demo
-          path: rbw-desktop/target/x86_64-pc-windows-msvc/debug/rbw-desktop.exe
+          path: rbw-desktop/target/x86_64-pc-windows-msvc/release/rbw-desktop.exe
           if-no-files-found: error
           retention-days: 14
