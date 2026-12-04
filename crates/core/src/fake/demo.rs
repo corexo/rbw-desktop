@@ -619,8 +619,10 @@ pub fn family() -> DemoAccount {
     vault.login("Airbnb", Some("Travel"), me, "https://www.airbnb.com");
     vault
         .add("Wi-Fi", Some("Household"), ItemContent::SecureNote)
-        .notes("Network: Martin-Home
-Password: on the router");
+        .notes(
+            "Network: Martin-Home
+Password: on the router",
+        );
     DemoAccount {
         profile: FAMILY,
         email: me,
