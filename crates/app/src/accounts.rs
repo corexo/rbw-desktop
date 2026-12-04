@@ -174,6 +174,12 @@ impl Accounts {
         }
     }
 
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn deliver_test_snapshot(&mut self, accounts: Vec<Account>, cx: &mut Context<Self>) {
+        self.settle(accounts, cx);
+        cx.emit(Refreshed);
+    }
+
     fn settle(&mut self, accounts: Vec<Account>, cx: &mut Context<Self>) {
         if self.list.ready() == Some(&accounts) {
             return;
@@ -183,6 +189,7 @@ impl Accounts {
         let closed = closed(self.list(), &accounts);
         for account in &closed {
             clipboard::account_closed(account, cx);
+            crate::vault_cache::clear_account(account, cx);
         }
         let none_unlocked = !accounts
             .iter()
@@ -203,9 +210,7 @@ fn closed(before: &[Account], now: &[Account]) -> Vec<AccountId> {
         .iter()
         .filter(|before| {
             before.state == LockState::Unlocked
-                && !now
-                    .iter()
-                    .any(|now| now.id == before.id && now.state == LockState::Unlocked)
+                && !now.iter().any(|now| same_unlocked_profile(before, now))
         })
         .map(|account| account.id.clone())
         .collect()
@@ -315,6 +320,42 @@ pub enum Request {
     SignedIn(AccountId),
     /// The person locked this account in the window.
     Locked(AccountId),
+}
+
+/// A profile name may be reused after an account is removed.
+pub(crate) fn same_unlocked_profile(expected: &Account, current: &Account) -> bool {
+    current.id == expected.id
+        && current.state == LockState::Unlocked
+        && current.email == expected.email
+        && current.server == expected.server
+}
+
+/// A queued read can finish after the shared account poll retired its owner.
+pub(crate) fn is_unlocked_profile(expected: &Account, cx: &App) -> bool {
+    Accounts::global(cx)
+        .read(cx)
+        .get(&expected.id)
+        .is_some_and(|current| same_unlocked_profile(expected, current))
+}
+
+/// Only for reads: CLI profile lookups are separate requests. An owner
+/// check can discard stale output, but cannot undo a credential delivery.
+pub(crate) fn read_from_unlocked_profile<T>(
+    backend: &dyn rbw_desktop_core::Backend,
+    expected: &Account,
+    operation: impl FnOnce(&AccountId) -> rbw_desktop_core::Result<T>,
+) -> rbw_desktop_core::Result<T> {
+    let check = || {
+        if same_unlocked_profile(expected, &backend.account(&expected.id)?) {
+            Ok(())
+        } else {
+            Err(Error::Locked)
+        }
+    };
+    check()?;
+    let result = operation(&expected.id);
+    check()?;
+    result
 }
 
 /// How people know the server: its host name.

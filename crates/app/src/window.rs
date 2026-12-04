@@ -223,6 +223,10 @@ impl Screen {
         }
     }
 
+    fn retired_vault(&self, cx: &App) -> bool {
+        matches!(self, Screen::Vault(view) if !view.read(cx).owner_is_unlocked(cx))
+    }
+
     /// Whether the screen is the one an account in `state` calls for.
     fn suits(&self, state: LockState) -> bool {
         matches!(
@@ -243,7 +247,7 @@ pub struct MainWindow {
     generation: usize,
     /// The screen being replaced, which fades out before the new one fades
     /// in.
-    leaving: Option<AnyView>,
+    leaving: Option<Screen>,
     alerts: Entity<Alerts>,
     /// Says when another rbw would lock the vault, once there is a backend
     /// to ask.
@@ -366,6 +370,14 @@ impl MainWindow {
                 }
             }
             backend::Load::Ready(_) => {
+                if self
+                    .leaving
+                    .as_ref()
+                    .is_some_and(|screen| screen.retired_vault(cx))
+                {
+                    self.leaving = None;
+                    cx.notify();
+                }
                 self.retrying = false;
                 if std::mem::take(&mut self.show_next) {
                     self.show_current(window, cx);
@@ -407,7 +419,7 @@ impl MainWindow {
             return;
         };
         self.choose(Some(account.id.clone()), cx);
-        if !self.screen.suits(account.state) || !self.shows_account(&account.id, cx) {
+        if !self.screen.suits(account.state) || !self.shows_account(&account, cx) {
             let screen = self.screen_for(account, accounts, window, cx);
             self.show(screen, window, cx);
             return;
@@ -428,11 +440,12 @@ impl MainWindow {
         }
     }
 
-    fn shows_account(&self, id: &AccountId, cx: &App) -> bool {
+    fn shows_account(&self, account: &Account, cx: &App) -> bool {
+        let id = &account.id;
         match &self.screen {
             Screen::SignIn(view) => view.read(cx).account() == Some(id),
             Screen::Lock(view) => view.read(cx).account() == id,
-            Screen::Vault(view) => view.read(cx).account() == id,
+            Screen::Vault(view) => view.read(cx).owns_profile(account),
             Screen::Loading | Screen::Unavailable(_) | Screen::Adding(_) => false,
         }
     }
@@ -490,7 +503,14 @@ impl MainWindow {
     fn handle(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         match request {
             Request::Show(id) => self.show_account(id, window, cx),
-            Request::OpenItem(account, item) => self.open_item(account, item, window, cx),
+            Request::OpenItem(account, item) => {
+                self.open_item(account.clone(), item.clone(), window, cx);
+                if let Screen::Vault(view) = &self.screen
+                    && view.read(cx).account() == &account
+                {
+                    view.update(cx, |vault, _| vault.restrict_open(item));
+                }
+            }
             Request::AddAccount => self.add_account(window, cx),
             Request::CancelAdd => self.show_current(window, cx),
             Request::Locked(id) => self.locked_here = Some(id),
@@ -566,9 +586,13 @@ impl MainWindow {
             Screen::Lock(_) | Screen::SignIn(_) | Screen::Unavailable(_)
         );
         let old = std::mem::replace(&mut self.screen, screen);
+        if let Screen::Vault(view) = &old {
+            view.update(cx, |vault, _| vault.cancel_across_code());
+        }
         self.leaving = match old {
-            Screen::Vault(_) if closes_vault => None,
-            old => old.view(),
+            Screen::Loading | Screen::Unavailable(_) => None,
+            Screen::Vault(_) if closes_vault || old.retired_vault(cx) => None,
+            old => Some(old),
         };
         self.generation += 1;
         // Nothing of a vault stays behind it once it has gone.
@@ -689,7 +713,7 @@ impl Render for MainWindow {
             }
             screen => screen.view().map(|view| view.into_any_element()),
         };
-        let leaving = self.leaving.clone();
+        let leaving = self.leaving.as_ref().and_then(Screen::view);
         let content = div()
             .key_context(CONTEXT)
             // Screens hold the keyboard themselves; a click on an empty
@@ -726,6 +750,35 @@ mod tests {
     use super::*;
     use rbw_desktop_core::{Backend, FakeBackend, ItemContent};
 
+    fn test_app(fake: &std::sync::Arc<FakeBackend>) -> gpui::TestAppContext {
+        let test = gpui::TestAppContext::single();
+        test.update(|cx| {
+            rbw_desktop_ui::init(cx);
+            crate::backend::init(fake.clone(), cx);
+            crate::clipboard::init(cx);
+            crate::icons::init(cx);
+            crate::preferences::init(cx);
+            crate::vault_cache::init(cx);
+            crate::accounts::init(cx);
+            crate::vault::init(cx);
+        });
+        test
+    }
+
+    fn open_test_window(
+        test: &mut gpui::TestAppContext,
+    ) -> (Entity<MainWindow>, &mut gpui::VisualTestContext) {
+        let mut main = None;
+        let (_root, cx) = test.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainWindow::new(None, window, cx));
+            main = Some(view.clone());
+            gpui::base::Root::new(view, window, cx)
+        });
+        let main = main.unwrap();
+        cx.run_until_parked();
+        (main, cx)
+    }
+
     #[test]
     fn opening_the_second_duplicate_displays_the_second_accounts_details() {
         let fake = std::sync::Arc::new(FakeBackend::new());
@@ -750,25 +803,8 @@ mod tests {
             login.username = marker.into();
             fake.edit_item(&account.id, &item.id, &item.data).unwrap();
         }
-        let mut test = gpui::TestAppContext::single();
-        test.update(|cx| {
-            rbw_desktop_ui::init(cx);
-            crate::backend::init(fake.clone(), cx);
-            crate::clipboard::init(cx);
-            crate::icons::init(cx);
-            crate::preferences::init(cx);
-            crate::vault_cache::init(cx);
-            crate::accounts::init(cx);
-            crate::vault::init(cx);
-        });
-        let mut main = None;
-        let (_root, cx) = test.add_window_view(|window, cx| {
-            let view = cx.new(|cx| MainWindow::new(None, window, cx));
-            main = Some(view.clone());
-            gpui::base::Root::new(view, window, cx)
-        });
-        let main = main.unwrap();
-        cx.run_until_parked();
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
         cx.update(|window, cx| {
             main.update(cx, |main, cx| {
                 main.show_account(accounts[0].id.clone(), window, cx)
@@ -784,9 +820,10 @@ mod tests {
         });
         cx.update(|_, cx| first.update(cx, |vault, cx| vault.load_across(cx)));
         cx.run_until_parked();
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
             first.update(cx, |vault, cx| {
-                vault.open_test_result(&accounts[1].id, &duplicate.id, cx)
+                vault.select_test_result(&accounts[1].id, &duplicate.id, cx);
+                vault.open_selected_across(window, cx)
             })
         });
         cx.run_until_parked();
@@ -802,6 +839,407 @@ mod tests {
                 panic!("expected login")
             };
             assert_eq!(login.username, "second-owner");
+        });
+    }
+
+    #[test]
+    fn protected_cross_account_copy_stays_in_search_until_the_user_opens_the_entry() {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        for account in fake.accounts().unwrap() {
+            fake.unlock_now(&account.id);
+        }
+        let accounts = fake.accounts().unwrap();
+        let (owner, target) = accounts
+            .iter()
+            .find_map(|owner| {
+                fake.items(&owner.id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|item| item.reprompt && item.has_code)
+                    .map(|item| (owner, item.id))
+            })
+            .unwrap();
+        let other = accounts.iter().find(|other| other.id != owner.id).unwrap();
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(other.id.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let start = cx.update(|_, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected starting vault")
+            };
+            assert_eq!(vault.read(cx).account(), &other.id);
+            vault.clone()
+        });
+        cx.update(|window, cx| start.update(cx, |vault, cx| vault.show_across(window, cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            start.update(cx, |vault, cx| {
+                vault.select_test_result(&owner.id, &target, cx)
+            })
+        });
+        cx.dispatch_action(crate::vault::CopyCode);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let Screen::Vault(view) = &main.read(cx).screen else {
+                panic!("expected starting vault")
+            };
+            assert_eq!(view.entity_id(), start.entity_id());
+            assert_eq!(view.read(cx).account(), &other.id);
+            assert!(view.read(cx).in_account_search());
+            assert_eq!(crate::clipboard::copy_count(cx), 0);
+        });
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                cx.debug_bounds(
+                    "toast: Confirmation required. Switch to this account using the account menu, then select the entry in its vault."
+                )
+                .is_some()
+            );
+            assert!(cx.debug_bounds("item-password-prompt").is_none());
+        }
+        // A protected result cannot initiate a password submission from either action.
+        cx.update(|window, cx| {
+            start.update(cx, |vault, cx| vault.open_selected_across(window, cx))
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(start.read(cx).in_account_search()));
+        #[cfg(debug_assertions)]
+        assert!(cx.debug_bounds("item-password-prompt").is_none());
+    }
+
+    #[test]
+    fn combined_menu_offers_copy_code_only_for_a_selected_code() {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        let account = fake.accounts().unwrap().remove(0);
+        fake.unlock_now(&account.id);
+        let items = fake.items(&account.id).unwrap();
+        let with_code = items.iter().find(|item| item.has_code).unwrap();
+        let without_code = items.iter().find(|item| !item.has_code).unwrap();
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(account.id.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let vault = cx.update(|window, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected vault")
+            };
+            let vault = vault.clone();
+            vault.update(cx, |vault, cx| vault.show_across(window, cx));
+            vault
+        });
+        cx.run_until_parked();
+        for (item, enabled) in [(without_code, false), (with_code, true)] {
+            cx.update(|_, cx| {
+                vault.update(cx, |vault, cx| {
+                    vault.select_test_result(&account.id, &item.id, cx)
+                })
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(
+                    window.is_action_available(&crate::vault::CopyCode, cx),
+                    enabled
+                )
+            });
+        }
+        cx.simulate_keystrokes("q z q z q z");
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(!window.is_action_available(&crate::vault::CopyCode, cx)));
+    }
+
+    #[test]
+    fn copying_a_duplicate_from_the_other_account_survives_down_and_clears_on_owner_lock() {
+        check_copy_cleanup(false);
+    }
+
+    #[test]
+    fn reassigning_an_unlocked_profile_discards_its_clipboard_and_old_vault() {
+        check_copy_cleanup(true);
+    }
+
+    fn check_copy_cleanup(replace_profile: bool) {
+        use rbw_desktop_core::Server;
+        let fake = std::sync::Arc::new(FakeBackend::empty());
+        let _first = fake
+            .add_account(&Server::BitwardenCom, "first@example.invalid")
+            .unwrap();
+        let second = fake
+            .add_account(&Server::BitwardenCom, "second@example.invalid")
+            .unwrap();
+        let accounts = fake.accounts().unwrap();
+        for account in &accounts {
+            fake.unlock_now(&account.id);
+            fake.add_logins(&account.id, 1);
+        }
+        let other_items = fake.items(&accounts[1].id).unwrap();
+        let duplicate = fake
+            .items(&accounts[0].id)
+            .unwrap()
+            .into_iter()
+            .find(|a| other_items.iter().any(|b| a.id == b.id && a.name == b.name))
+            .unwrap()
+            .id;
+        for (account, name, seed) in [
+            (&accounts[0], "first", "synthetic A"),
+            (&accounts[1], "zqzfixture", "synthetic B"),
+        ] {
+            let mut item = fake.item(&account.id, &duplicate).unwrap();
+            let ItemContent::Login(login) = &mut item.data.content else {
+                panic!("expected login")
+            };
+            login.totp = seed.into();
+            item.data.name = name.into();
+            fake.edit_item(&account.id, &duplicate, &item.data).unwrap();
+        }
+
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(accounts[0].id.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected vault")
+            };
+            vault
+                .clone()
+                .update(cx, |vault, cx| vault.show_across(window, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("z q z");
+        cx.run_until_parked();
+        let code = |index: usize| {
+            fake.verification_code(&accounts[index].id, &duplicate)
+                .unwrap()
+                .code
+        };
+        let before = code(1);
+        fake.set_latency_of(
+            rbw_desktop_core::Operation::VerificationCode,
+            Duration::from_millis(10),
+        );
+        // Queue Down in the same event turn, before the asynchronous copy can finish.
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::vault::CopyCode), cx);
+            window.dispatch_action(Box::new(crate::vault::SelectNext), cx);
+        });
+        cx.run_until_parked();
+        let after = code(1);
+        let first = code(0);
+        cx.update(|_, cx| {
+            let held = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap();
+            assert!(held == before.expose() || held == after.expose());
+            assert!(held != first.expose());
+            assert_eq!(crate::clipboard::copy_count(cx), 1);
+        });
+        assert_eq!(accounts[1].id, second);
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| main.show_account(second.clone(), window, cx))
+        });
+        cx.run_until_parked();
+        let old = cx.update(|_, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected owner vault")
+            };
+            vault.entity_id()
+        });
+        let mut panel_app = cx.cx.clone();
+        let mut panel_window = None;
+        if replace_profile {
+            panel_app.update(crate::panel::init);
+            let (_, panel_cx) = panel_app.add_window_view(|window, cx| {
+                let panel = cx.new(|cx| crate::panel::QuickPanel::new(window, cx));
+                gpui::base::Root::new(panel, window, cx)
+            });
+            panel_cx.simulate_keystrokes("z q z");
+            fake.fail(
+                rbw_desktop_core::Operation::VerificationCode,
+                Error::RepromptRequired,
+            );
+            panel_cx.simulate_keystrokes(crate::secondary!("alt-c"));
+            panel_cx.run_until_parked();
+            #[cfg(debug_assertions)]
+            assert!(panel_cx.debug_bounds("item-password-prompt").is_some());
+            panel_cx.simulate_keystrokes("a b");
+            fake.succeed(rbw_desktop_core::Operation::VerificationCode);
+            panel_window = Some(panel_cx);
+        }
+        if replace_profile {
+            fake.remove_account(&second).unwrap();
+            let replacement = fake
+                .add_account(&Server::BitwardenEu, "second@example.invalid")
+                .unwrap();
+            assert_eq!(replacement, second);
+            fake.unlock_now(&replacement);
+        } else {
+            fake.lock(&second).unwrap();
+        }
+        cx.update(|_, cx| accounts::refresh(cx));
+        cx.run_until_parked();
+        if let Some(panel_cx) = panel_window {
+            panel_cx.run_until_parked();
+            #[cfg(debug_assertions)]
+            assert!(panel_cx.debug_bounds("item-password-prompt").is_none());
+        }
+        cx.update(|_, cx| {
+            assert!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_none()
+            );
+            assert!(!crate::clipboard::has_pending_secret(cx));
+            let main = main.read(cx);
+            assert!(main.leaving.is_none());
+            if replace_profile {
+                let Screen::Vault(current) = &main.screen else {
+                    panic!("expected replacement vault")
+                };
+                assert_ne!(current.entity_id(), old);
+                assert!(
+                    current
+                        .read(cx)
+                        .owns_profile(&fake.account(&second).unwrap())
+                );
+                assert!(current.read(cx).shown_item(cx).is_none());
+            } else {
+                assert!(matches!(main.screen, Screen::Lock(_)));
+            }
+        });
+    }
+
+    #[test]
+    fn replacing_another_profile_requires_a_new_selection_even_for_the_same_item_id() {
+        use rbw_desktop_core::Server;
+        let fake = std::sync::Arc::new(FakeBackend::empty());
+        let first = fake
+            .add_account(&Server::BitwardenCom, "first@example.invalid")
+            .unwrap();
+        fake.unlock_now(&first);
+        let add_owner = |server: Server| {
+            let owner = fake.add_account(&server, "other@example.invalid").unwrap();
+            fake.unlock_now(&owner);
+            fake.add_logins(&owner, 1);
+            let id = fake.items(&owner).unwrap().remove(0).id;
+            let mut item = fake.item(&owner, &id).unwrap();
+            let ItemContent::Login(login) = &mut item.data.content else {
+                panic!("expected login")
+            };
+            login.totp = "synthetic seed".into();
+            fake.edit_item(&owner, &id, &item.data).unwrap();
+            (owner, id)
+        };
+        let original = add_owner(Server::BitwardenCom);
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        cx.update(|window, cx| main.update(cx, |main, cx| main.show_account(first, window, cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected vault")
+            };
+            vault
+                .clone()
+                .update(cx, |vault, cx| vault.show_across(window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(window.is_action_available(&crate::vault::CopyCode, cx)));
+        fake.remove_account(&original.0).unwrap();
+        assert_eq!(add_owner(Server::BitwardenEu), original);
+        cx.update(|_, cx| accounts::refresh(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(!window.is_action_available(&crate::vault::CopyCode, cx)));
+        cx.dispatch_action(crate::vault::CopyCode);
+        cx.update(|_, cx| assert_eq!(crate::clipboard::copy_count(cx), 0));
+        cx.simulate_keystrokes("down");
+        cx.update(|window, cx| assert!(window.is_action_available(&crate::vault::CopyCode, cx)));
+    }
+
+    #[test]
+    fn removing_the_active_owner_drops_its_transition_and_ignores_a_late_list() {
+        check_removed_owner(false);
+    }
+
+    #[test]
+    fn removing_an_outgoing_owner_stops_an_existing_transition() {
+        check_removed_owner(true);
+    }
+
+    fn check_removed_owner(already_switched: bool) {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        for account in fake.accounts().unwrap() {
+            fake.unlock_now(&account.id);
+        }
+        let accounts = fake.accounts().unwrap();
+        let mut test = test_app(&fake);
+        let (main, cx) = open_test_window(&mut test);
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(accounts[0].id.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        // A deliberate switch between two still-unlocked owners can animate.
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(accounts[1].id.clone(), window, cx);
+                assert!(main.leaving.is_some());
+                main.show_account(accounts[0].id.clone(), window, cx);
+                assert!(main.leaving.is_some());
+            })
+        });
+        cx.run_until_parked();
+        let old = cx.update(|_, cx| {
+            let Screen::Vault(old) = &main.read(cx).screen else {
+                panic!("expected first vault")
+            };
+            assert!(crate::vault_cache::get(&accounts[0].id, cx).is_some());
+            old.clone()
+        });
+        fake.set_latency_of(
+            rbw_desktop_core::Operation::Items,
+            Duration::from_millis(10),
+        );
+        cx.update(|window, cx| {
+            old.update(cx, |vault, cx| vault.reload(cx));
+            if already_switched {
+                main.update(cx, |main, cx| {
+                    // Select B while A is still valid, before the removal poll settles.
+                    main.choose(Some(accounts[1].id.clone()), cx);
+                    main.show_current(window, cx);
+                    assert!(main.leaving.is_some());
+                });
+            }
+            // Deliver the removal poll before the already queued list reply. The
+            // fake keeps its old list readable to reproduce a stale successful reply.
+            Accounts::global(cx).update(cx, |state, cx| {
+                state.deliver_test_snapshot(vec![accounts[1].clone()], cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let main = main.read(cx);
+            let Screen::Vault(current) = &main.screen else {
+                panic!("expected remaining vault")
+            };
+            assert_eq!(current.read(cx).account(), &accounts[1].id);
+            assert!(main.leaving.is_none());
+            assert!(crate::vault_cache::get(&accounts[0].id, cx).is_none());
         });
     }
 }

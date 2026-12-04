@@ -6,7 +6,7 @@ use gpui::{
 use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
 use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
 
-use super::{VaultView, search_index};
+use super::{VaultView, across_code::CodeAction, search_index};
 use crate::accounts::{self, Accounts};
 use crate::backend;
 
@@ -19,6 +19,7 @@ enum Selection {
 }
 
 pub(super) struct Across {
+    pub(super) action: CodeAction,
     index: Option<search_index::SearchIndex>,
     visible: Vec<usize>,
     selected: Option<usize>,
@@ -30,8 +31,9 @@ pub(super) struct Across {
 }
 
 impl Across {
-    fn loading(restore: Selection, load: Task<()>) -> Self {
+    fn loading(restore: Selection, load: Task<()>, action: CodeAction) -> Self {
         Self {
+            action,
             index: None,
             visible: Vec::new(),
             selected: None,
@@ -52,6 +54,22 @@ impl Across {
         self.selected_row()
             .map(|row| Selection::Item(row.account.clone(), row.item.summary.id.clone()))
             .unwrap_or_else(|| self.restore.clone())
+    }
+
+    pub(super) fn accounts_changed(&mut self, before: &[Account], now: &[Account]) {
+        if let Selection::Item(owner, _) = self.selection_to_restore()
+            && !before
+                .iter()
+                .find(|account| account.id == owner)
+                .is_some_and(|old| {
+                    now.iter()
+                        .any(|current| crate::accounts::same_unlocked_profile(old, current))
+                })
+        {
+            // Profile names and item IDs can both recur after an account is replaced.
+            self.selected = None;
+            self.restore = Selection::Cleared;
+        }
     }
 
     fn filter(&mut self, query: &str) {
@@ -79,9 +97,11 @@ impl Across {
     }
 }
 
+pub(super) const PROTECTED_OPEN_NOTICE: &str = "Confirmation required. Switch to this account using the account menu, then select the entry in its vault.";
+
 impl VaultView {
     #[cfg(all(test, feature = "headless-tests"))]
-    pub(crate) fn open_test_result(
+    pub(crate) fn select_test_result(
         &mut self,
         owner: &AccountId,
         item: &ItemId,
@@ -99,7 +119,13 @@ impl VaultView {
                 })
                 .unwrap(),
         );
-        self.open_selected_across(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn show_across(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_across_code();
+        self.load_across(cx);
+        self.find(&super::Find, window, cx);
     }
 
     pub(crate) fn load_across(&mut self, cx: &mut Context<Self>) {
@@ -118,13 +144,21 @@ impl VaultView {
             |this, result, cx| {
                 let query = this.query(cx);
                 if let Some(across) = &mut this.across {
+                    if let Ok(index) = &result {
+                        across.action.validate(index);
+                    }
                     across.index = result.ok();
                     across.filter(&query);
                     cx.notify();
                 }
             },
         );
-        self.across = Some(Across::loading(restore, load));
+        let action = self
+            .across
+            .as_mut()
+            .map(|across| across.action.on_refresh(&self.accounts))
+            .unwrap_or_default();
+        self.across = Some(Across::loading(restore, load, action));
         cx.notify();
     }
 
@@ -155,6 +189,10 @@ impl VaultView {
                 (None, true) => 0,
                 (None, false) => last,
             };
+            if across.selected == Some(selected) {
+                return;
+            }
+            across.action = CodeAction::default();
             across.selected = Some(selected);
             across
                 .scroll
@@ -163,16 +201,66 @@ impl VaultView {
         }
     }
 
-    pub(super) fn open_selected_across(&mut self, cx: &mut Context<Self>) {
-        if let Some(row) = self.across.as_ref().and_then(Across::selected_row) {
-            self.open_across(row, cx);
+    pub(super) fn selected_across_row(&self) -> Option<&search_index::SearchRow> {
+        self.across.as_ref()?.selected_row()
+    }
+
+    pub(crate) fn open_selected_across(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.selected_across_row().cloned() {
+            self.open_across(&row, window, cx);
         }
     }
 
-    fn open_across(&self, row: &search_index::SearchRow, cx: &mut Context<Self>) {
-        if let Some(request) = row.open_request(Accounts::global(cx).read(cx).list()) {
-            cx.emit(request);
-        }
+    fn open_across(
+        &mut self,
+        row: &search_index::SearchRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self
+            .accounts
+            .iter()
+            .find(|owner| owner.id == row.account)
+            .cloned()
+        else {
+            return;
+        };
+        let row = row.clone();
+        let expected = owner.clone();
+        let requested_item = row.item.summary.id.clone();
+        self.menu_task = backend::request_in(
+            window,
+            cx,
+            move |backend| {
+                crate::accounts::read_from_unlocked_profile(backend, &expected, |id| {
+                    backend
+                        .items(id)?
+                        .into_iter()
+                        .find(|item| item.id == requested_item)
+                        .map(|item| item.reprompt)
+                        .ok_or(rbw_desktop_core::Error::NotFound)
+                })
+            },
+            move |this, result, window, cx| {
+                if this.across.is_none() || !crate::accounts::is_unlocked_profile(&owner, cx) {
+                    return;
+                }
+                match result {
+                    Ok(false) => {
+                        if let Some(request) =
+                            row.open_request(Accounts::global(cx).read(cx).list())
+                        {
+                            cx.emit(request);
+                        }
+                    }
+                    Ok(true) => crate::alerts::toast(PROTECTED_OPEN_NOTICE, window, cx),
+                    Err(error) => {
+                        crate::accounts::refresh(cx);
+                        this.show_error(&error, cx);
+                    }
+                }
+            },
+        );
     }
 
     pub(super) fn render_across(
@@ -255,17 +343,25 @@ impl VaultView {
                                 .map_or_else(|| name.clone(), |user| format!("{name} · {user}"));
                             let accessible = format!("{}, {subtitle}", item.name);
                             let target = row.clone();
-                            let open =
-                                cx.listener(move |view, _, _, cx| view.open_across(&target, cx));
+                            let open = list_row(
+                                ("all-accounts-result", pos),
+                                item.name.clone(),
+                                Some(subtitle.into()),
+                                Some(pos) == across.selected,
+                            )
+                            .accessibility_label(accessible)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| this.open_across(&target, window, cx),
+                            ));
+                            let code = item.has_code.then(|| {
+                                super::across_code::copy_button(row, account, &name, pos, cx)
+                            });
                             Some(
-                                list_row(
-                                    ("all-accounts-result", pos),
-                                    item.name.clone(),
-                                    Some(subtitle.into()),
-                                    Some(pos) == across.selected,
-                                )
-                                .accessibility_label(accessible)
-                                .on_click(open),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(div().min_w_0().flex_1().child(open))
+                                    .children(code),
                             )
                         })
                         .collect()
@@ -297,7 +393,7 @@ impl VaultView {
     }
 }
 
-fn account_label(account: &Account, accounts: &[Account]) -> String {
+pub(super) fn account_label(account: &Account, accounts: &[Account]) -> String {
     let name = accounts::name(account);
     let server = accounts::server_name(&account.server);
     let ambiguous = accounts.iter().any(|other| {
@@ -328,7 +424,7 @@ mod tests {
         let accounts = backend.accounts().unwrap();
         let index = search_index::load(&backend, &accounts);
         let full_count = index.rows.len();
-        let mut across = Across::loading(Selection::First, Task::ready(()));
+        let mut across = Across::loading(Selection::First, Task::ready(()), CodeAction::default());
         across.index = Some(index);
         across.filter("grafana");
         assert_eq!(across.visible.len(), 1);
@@ -353,14 +449,22 @@ mod tests {
             rows: accounts.iter().map(row).collect(),
             failed: vec![],
         };
-        let mut before = Across::loading(Selection::First, Task::ready(()));
+        let mut before = Across::loading(Selection::First, Task::ready(()), CodeAction::default());
         before.index = Some(index());
         before.filter("shared");
         before.selected = Some(1);
 
         // A second reload can replace one that has not finished yet.
-        let pending = Across::loading(before.selection_to_restore(), Task::ready(()));
-        let mut after = Across::loading(pending.selection_to_restore(), Task::ready(()));
+        let pending = Across::loading(
+            before.selection_to_restore(),
+            Task::ready(()),
+            CodeAction::default(),
+        );
+        let mut after = Across::loading(
+            pending.selection_to_restore(),
+            Task::ready(()),
+            CodeAction::default(),
+        );
         after.index = Some(index());
         after.filter("shared");
         assert_eq!(
@@ -371,7 +475,11 @@ mod tests {
         // The selected owner locks. A surviving duplicate cannot take its place,
         // even after another account update or when only unrelated items remain.
         for remaining_name in ["Shared", "Different"] {
-            let mut next = Across::loading(after.selection_to_restore(), Task::ready(()));
+            let mut next = Across::loading(
+                after.selection_to_restore(),
+                Task::ready(()),
+                CodeAction::default(),
+            );
             let remaining = super::super::tests::item(remaining_name, ItemKind::Login);
             next.index = Some(search_index::SearchIndex {
                 rows: vec![search_index::SearchRow {
@@ -384,7 +492,11 @@ mod tests {
             assert!(next.selected_row().is_none());
             after = next;
         }
-        let mut unlocked = Across::loading(after.selection_to_restore(), Task::ready(()));
+        let mut unlocked = Across::loading(
+            after.selection_to_restore(),
+            Task::ready(()),
+            CodeAction::default(),
+        );
         unlocked.index = Some(index());
         unlocked.filter("");
         assert!(unlocked.selected_row().is_none());

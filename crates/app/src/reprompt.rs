@@ -5,8 +5,8 @@
 
 use gpui::base::input::{InputEvent, InputState};
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    Styled as _, Task, Window, div, px,
+    App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Task, Window, div, px,
 };
 use rbw_desktop_core::{AccountId, Error, ItemId, Secret};
 use rbw_desktop_ui::{ButtonStyle, IconName, button, field_error, motion, text_field};
@@ -141,6 +141,7 @@ impl Render for Reprompt {
                 .on_click(cx.listener(|this, _, window, cx| this.unlock(window, cx))),
         );
         div()
+            .debug_selector(|| "item-password-prompt".into())
             .w_full()
             .flex()
             .flex_col()
