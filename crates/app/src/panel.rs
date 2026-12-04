@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 #[cfg(any(unix, test))]
@@ -73,7 +72,6 @@ const SIZE: gpui::Size<Pixels> = size(px(306.), px(488.));
 const RECENT: usize = 10;
 /// A click on the menu bar item that closed the panel, by taking the
 /// keyboard from it, doesn't open it again straight away.
-#[cfg(unix)]
 const REOPEN_AFTER: Duration = Duration::from_millis(400);
 
 pub fn init(cx: &mut App) {
@@ -115,21 +113,19 @@ pub enum Anchor {
 #[derive(Default)]
 struct PanelWindow {
     window: Option<AnyWindowHandle>,
-    #[cfg(unix)]
     closed_at: Option<Instant>,
 }
 
 impl Global for PanelWindow {}
 
 /// The panel's window, while it is open.
-#[cfg(unix)]
+#[allow(dead_code)]
 pub fn window(cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<PanelWindow>()
         .and_then(|state| state.window)
 }
 
 /// Opens the panel, or closes it if it is open.
-#[cfg(unix)]
 pub fn toggle(anchor: Anchor, cx: &mut App) {
     let state = cx.global::<PanelWindow>();
     if let Some(handle) = state.window {
@@ -327,10 +323,8 @@ impl QuickPanel {
         cx.on_release(|_, cx| {
             let state = cx.global_mut::<PanelWindow>();
             state.window = None;
-            #[cfg(unix)]
-            {
-                state.closed_at = Some(Instant::now());
-            }
+            state.closed_at = Some(Instant::now());
+            crate::autotype::cancel();
         })
         .detach();
         let mut this = Self {
@@ -642,9 +636,46 @@ impl QuickPanel {
         );
     }
 
-    /// Return: copies what the selected item is for.
+    /// Return: copies what the selected item is for, or, after the tray's
+    /// "Fill into previous window", types a login into that window.
     fn copy_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::autotype::pending()
+            && let Some(item) = self
+                .selection
+                .target()
+                .and_then(|row| self.item(row))
+                .cloned()
+            && item.kind == ItemKind::Login
+        {
+            self.auto_type(item, window, cx);
+            return;
+        }
         self.copy_selected(|kind| Some(Part::main(kind)), window, cx);
+    }
+
+    /// Fetches a login through the agent and types it into the window
+    /// remembered for auto-type. An item that asks for the master password
+    /// again asks for it first, as copying does.
+    fn auto_type(&mut self, item: Arc<ItemSummary>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(account) = self.account_id().filter(|_| self.loaded.is_some()) else {
+            return;
+        };
+        let requested = item.id.clone();
+        self.copy_task = backend::request_in(
+            window,
+            cx,
+            move |backend| backend.item(&account, &requested),
+            move |this, result, window, cx| match result {
+                Ok(full) => {
+                    let username = Part::Username.value(&full).expose().to_string();
+                    let password = Part::Password.value(&full);
+                    crate::autotype::fill(username, password);
+                    window.remove_window();
+                }
+                Err(Error::RepromptRequired) => this.ask_password(item, Part::Password, window, cx),
+                Err(error) => this.say(backend::describe(&error), cx),
+            },
+        );
     }
 
     fn open_in_vault(&mut self, _: &OpenInVault, _: &mut Window, cx: &mut Context<Self>) {

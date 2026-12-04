@@ -1,5 +1,6 @@
 mod accounts;
 mod alerts;
+mod autotype;
 mod backend;
 mod clipboard;
 mod command_line;
@@ -20,7 +21,6 @@ mod reprompt;
 mod settings;
 mod sign_in;
 mod touch_id;
-#[cfg(unix)]
 mod tray;
 mod vault;
 mod vault_cache;
@@ -93,10 +93,7 @@ fn main() {
         // ask it once that update is over.
         cx.on_window_closed(|cx, _| {
             cx.defer(|cx| {
-                #[cfg(unix)]
                 let keep_running = tray::keeps_app_running(cx);
-                #[cfg(windows)]
-                let keep_running = false;
                 if cx.windows().is_empty() && !keep_running {
                     cx.quit();
                 } else {
@@ -163,7 +160,6 @@ pub fn start(backend: Arc<dyn Backend>, cx: &mut App) {
     preferences::init(cx);
     vault_cache::init(cx);
     accounts::init(cx);
-    #[cfg(unix)]
     tray::init(cx);
 }
 

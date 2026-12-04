@@ -16,6 +16,9 @@ use crate::{AccountId, Error, REQUIRED_RBW, Result, TwoStepMethod};
 /// Overrides where to find `rbw`: the path of the binary.
 pub const RBW_ENV: &str = "RBW_DESKTOP_RBW";
 
+/// The file name of the `rbw` program on this system.
+pub const RBW_EXE: &str = if cfg!(windows) { "rbw.exe" } else { "rbw" };
+
 /// How long a call may take: local calls answer in milliseconds, but the
 /// first one may start the agent, and calls that reach the server wait for
 /// it.
@@ -64,10 +67,19 @@ impl Rbw {
         if let Some(path) = bundled() {
             return Self::checked(path, true);
         }
+        // Windows: an rbw.exe unpacked next to the app's executable.
+        #[cfg(windows)]
+        if let Some(path) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join(RBW_EXE)))
+            .filter(|path| path.is_file())
+        {
+            return Self::checked(path, false);
+        }
         let path = std::env::var_os("PATH")
             .and_then(|path| {
                 std::env::split_paths(&path)
-                    .map(|dir| dir.join("rbw"))
+                    .map(|dir| dir.join(RBW_EXE))
                     .find(|path| path.is_file())
             })
             .ok_or(Error::RbwNotFound)?;
@@ -299,13 +311,13 @@ fn bundled() -> Option<PathBuf> {
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .ok()?;
-    Some(exe.parent()?.parent()?.join(BUNDLED).join("rbw")).filter(|path| path.is_file())
+    Some(exe.parent()?.parent()?.join(BUNDLED).join(RBW_EXE)).filter(|path| path.is_file())
 }
 
 /// Whether `rbw` sits where the packages put the app's: in this app, or in
 /// a copy of it somewhere else.
 pub fn in_an_app(rbw: &Path) -> bool {
-    rbw.ends_with(Path::new(BUNDLED).join("rbw"))
+    rbw.ends_with(Path::new(BUNDLED).join(RBW_EXE))
 }
 
 fn transient(path: &Path) -> bool {
@@ -454,7 +466,7 @@ pub fn method_id(method: TwoStepMethod) -> u8 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

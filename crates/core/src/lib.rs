@@ -15,7 +15,6 @@ mod fake;
 mod generator;
 mod icon;
 mod item;
-#[cfg(unix)]
 mod rbw;
 mod secret;
 mod settings;
@@ -44,7 +43,6 @@ pub use item::{
 };
 /// Minimum rbw-ng release supported by the Unix backend.
 pub const REQUIRED_RBW: &str = "1.19.0";
-#[cfg(unix)]
 pub use rbw::{RBW_ENV, RbwBackend, session_dir};
 pub use secret::Secret;
 pub use settings::{Preferences, SortOrder, WindowPlace};

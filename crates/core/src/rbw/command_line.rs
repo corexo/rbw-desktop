@@ -3,10 +3,11 @@
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use super::process::{BUNDLED, in_an_app};
+use super::process::{BUNDLED, RBW_EXE, in_an_app};
 use crate::{CommandLineTool, Error, Result, ToolState};
 
 /// Runs a shell script as an administrator, asking the person first;
@@ -23,7 +24,7 @@ pub struct Link {
 impl Link {
     pub fn new(folder: &Path, target: &Path) -> Self {
         Self {
-            path: folder.join("rbw"),
+            path: folder.join(RBW_EXE),
             target: std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
         }
     }
@@ -106,7 +107,10 @@ impl Link {
         if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
             std::fs::remove_file(&self.path)?;
         }
-        std::os::unix::fs::symlink(&self.target, &self.path)
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(&self.target, &self.path);
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(&self.target, &self.path);
     }
 
     /// What `link` does, for a shell run as an administrator: `ln` without
@@ -192,13 +196,19 @@ pub fn first_other(folders: impl IntoIterator<Item = PathBuf>, own: &Path) -> Op
     let own = std::fs::canonicalize(own).ok();
     folders
         .into_iter()
-        .map(|folder| folder.join("rbw"))
+        .map(|folder| folder.join(RBW_EXE))
         .find(|rbw| executable(rbw) && std::fs::canonicalize(rbw).ok() != own)
 }
 
+#[cfg(unix)]
 fn executable(path: &Path) -> bool {
     std::fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
+fn executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Where a terminal may find an `rbw`: the folders of the app's `PATH`,
@@ -212,7 +222,7 @@ pub fn terminal_folders(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::cell::RefCell;
     use std::fs::Permissions;
@@ -279,7 +289,11 @@ mod tests {
         let link = Link::new(&scratch.0.join("bin"), &own);
         std::fs::create_dir(scratch.0.join("bin")).unwrap();
         // the app before it moved
-        symlink(scratch.0.join("gone").join(BUNDLED).join("rbw"), &link.path).unwrap();
+        symlink(
+            scratch.0.join("gone").join(BUNDLED).join(RBW_EXE),
+            &link.path,
+        )
+        .unwrap();
         assert_eq!(link.status().state, ToolState::Off);
         link.turn_on(None).unwrap();
         assert_eq!(link.status().state, ToolState::On);

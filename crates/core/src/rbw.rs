@@ -9,6 +9,7 @@ mod process;
 
 use std::collections::HashMap;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -280,10 +281,11 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()>
         WRITES.fetch_add(1, Ordering::Relaxed)
     ));
     let partial = path.with_file_name(name);
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let written = options
         .open(&partial)
         .and_then(|mut file| {
             file.write_all(text.as_bytes())?;
@@ -299,11 +301,15 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()>
 /// Makes the folder, and the ones it is in, for this user only, and makes
 /// it so if it was there already.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    // Windows: the profile folders are already private to the user.
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
 }
 
 // The app's folders, named after APP_ID's parts: macOS names them after the
@@ -1190,7 +1196,7 @@ impl Backend for RbwBackend {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

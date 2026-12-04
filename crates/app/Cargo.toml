@@ -31,3 +31,7 @@ ksni = { version = "0.3.7", default-features = false, features = ["async-io"] }
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3"
 tray-icon = { version = "0.26.1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.26.1", default-features = false }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }

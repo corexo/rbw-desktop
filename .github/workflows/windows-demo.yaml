@@ -2,7 +2,7 @@ name: Windows x64 demo
 
 on:
   push:
-    branches: [wt-FW-5, develop, main]
+    branches: [wt-FW-5, wt-FW-6, develop, main]
   pull_request:
     branches: [develop, main]
   workflow_dispatch: {}
@@ -40,6 +40,9 @@ jobs:
         run: cargo build --locked --release --target x86_64-pc-windows-msvc -p rbw-desktop
       - name: Test native build with synthetic vaults
         run: cargo test --locked --target x86_64-pc-windows-msvc --workspace --features headless-tests
+        env:
+          # Windows now runs the real rbw by default; the tests use the demo.
+          RBW_DESKTOP_DEMO: ""
       - uses: actions/upload-artifact@v7
         with:
           name: Fastwarden-Windows-x64-demo

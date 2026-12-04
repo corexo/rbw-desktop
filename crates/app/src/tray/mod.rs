@@ -6,7 +6,8 @@
 //! app is as it would be without one: closing its last window quits it.
 
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
-#[cfg_attr(not(target_os = "macos"), path = "linux.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "linux.rs")]
 mod platform;
 
 use futures::StreamExt as _;
@@ -31,8 +32,15 @@ pub enum Event {
     OpenVault,
     Lock,
     Quit,
+    /// Windows: the panel, centred, to search the vault.
+    #[cfg(windows)]
+    QuickSearch,
+    /// Windows: the panel, to pick a login to type into the window that
+    /// was in front when the menu opened.
+    #[cfg(windows)]
+    AutoType,
     /// Something started or stopped showing the item.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     HostChanged,
 }
 
@@ -186,8 +194,21 @@ impl MenuBar {
                 .detach();
             }
             Event::Quit => cx.quit(),
+            #[cfg(windows)]
+            Event::QuickSearch => {
+                crate::autotype::cancel();
+                panel::open(Anchor::Centered, cx);
+            }
+            #[cfg(windows)]
+            Event::AutoType => {
+                if !crate::autotype::pending() {
+                    log::info!("auto-type: no window to fill");
+                    return;
+                }
+                panel::open(Anchor::Centered, cx);
+            }
             // Whether something shows the item, which Settings says.
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(unix, not(target_os = "macos")))]
             Event::HostChanged => cx.notify(),
         }
     }
