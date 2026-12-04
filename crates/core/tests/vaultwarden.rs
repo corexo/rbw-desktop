@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! The real backend against a Vaultwarden server, through rbw-ng. Run it
 //! with `crates/core/tests/vaultwarden.sh`, which starts the server, makes
 //! the accounts and sets the variables below; plain `cargo test` skips it.

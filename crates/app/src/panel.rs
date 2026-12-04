@@ -6,12 +6,15 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(any(unix, test))]
+use gpui::Bounds;
 use gpui::base::input::{InputEvent, InputState};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity,
-    FocusHandle, Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, KeyBinding,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, DisplayId, Entity, FocusHandle,
+    Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString, Styled as _,
     Subscription, Task, UniformListScrollHandle, Window, WindowOptions, actions, div, point,
     prelude::FluentBuilder as _, px, size, uniform_list,
@@ -70,6 +73,7 @@ const SIZE: gpui::Size<Pixels> = size(px(306.), px(488.));
 const RECENT: usize = 10;
 /// A click on the menu bar item that closed the panel, by taking the
 /// keyboard from it, doesn't open it again straight away.
+#[cfg(unix)]
 const REOPEN_AFTER: Duration = Duration::from_millis(400);
 
 pub fn init(cx: &mut App) {
@@ -103,7 +107,7 @@ pub enum Anchor {
     },
     /// Where the pointer was, on the whole screen: the panel opens next to
     /// it, above it in the bottom half.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     Pointer(Point<Pixels>),
     Centered,
 }
@@ -111,18 +115,21 @@ pub enum Anchor {
 #[derive(Default)]
 struct PanelWindow {
     window: Option<AnyWindowHandle>,
+    #[cfg(unix)]
     closed_at: Option<Instant>,
 }
 
 impl Global for PanelWindow {}
 
 /// The panel's window, while it is open.
+#[cfg(unix)]
 pub fn window(cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<PanelWindow>()
         .and_then(|state| state.window)
 }
 
 /// Opens the panel, or closes it if it is open.
+#[cfg(unix)]
 pub fn toggle(anchor: Anchor, cx: &mut App) {
     let state = cx.global::<PanelWindow>();
     if let Some(handle) = state.window {
@@ -158,7 +165,10 @@ pub fn open(anchor: Anchor, cx: &mut App) {
 
 /// Where the panel's top-left corner goes, kept on the display.
 fn origin(anchor: Anchor, cx: &App) -> Option<(Point<Pixels>, Option<DisplayId>)> {
+    #[cfg(unix)]
     let margin = px(8.);
+    #[cfg(windows)]
+    let _ = cx;
     match anchor {
         #[cfg(target_os = "macos")]
         Anchor::Item {
@@ -170,7 +180,7 @@ fn origin(anchor: Anchor, cx: &App) -> Option<(Point<Pixels>, Option<DisplayId>)
             let display = cx.find_display(display)?.id();
             Some((under_item(item, screen, margin), Some(display)))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         Anchor::Pointer(at) => {
             let display = cx
                 .displays()
@@ -213,6 +223,7 @@ fn under_item(item: Bounds<Pixels>, screen: Bounds<Pixels>, margin: Pixels) -> P
 
 /// The panel's corner at `at`, moved as little as needed for the panel to
 /// stay `margin` inside the display.
+#[cfg(any(unix, test))]
 fn keep_on(at: Point<Pixels>, display: Bounds<Pixels>, margin: Pixels) -> Point<Pixels> {
     point(
         at.x.clamp(
@@ -316,7 +327,10 @@ impl QuickPanel {
         cx.on_release(|_, cx| {
             let state = cx.global_mut::<PanelWindow>();
             state.window = None;
-            state.closed_at = Some(Instant::now());
+            #[cfg(unix)]
+            {
+                state.closed_at = Some(Instant::now());
+            }
         })
         .detach();
         let mut this = Self {

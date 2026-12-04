@@ -63,7 +63,7 @@ use gpui::App;
 /// Initializes gpui-base and the theme. Call once, before opening windows.
 pub fn init(cx: &mut App) {
     gpui::base::init(cx);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     platform::load_fonts(cx);
     Theme::init(cx);
     sync_base_theme(cx);

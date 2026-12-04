@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Context, Global, Task, Window};
-use rbw_desktop_core::{Backend, Error, RbwBackend, Result};
+use rbw_desktop_core::{Backend, Error, Result};
 
 use crate::demo;
 
@@ -14,13 +14,26 @@ struct Shared(Arc<dyn Backend>);
 
 impl Global for Shared {}
 
-/// The backend the app runs on: rbw, or the demo's when `RBW_DESKTOP_DEMO`
-/// is set. It fails when rbw is missing or too old. It blocks while it
-/// asks rbw its version.
+/// Windows runs the in-memory demo, by default with its three accounts all
+/// unlocked to use them together. On Unix, setting `RBW_DESKTOP_DEMO`
+/// selects the demo; otherwise connecting asks the installed rbw for its version.
 pub fn connect() -> Result<Arc<dyn Backend>> {
-    match demo::words() {
-        Some(words) => Ok(Arc::new(demo::backend(&words)?)),
-        None => Ok(Arc::new(RbwBackend::new()?)),
+    connect_with(demo::words().as_deref())
+}
+
+/// What the Windows demo starts with when `RBW_DESKTOP_DEMO` asks nothing.
+#[cfg(any(windows, test))]
+const WINDOWS_DEMO: &str = "family,all-unlocked";
+
+fn connect_with(words: Option<&str>) -> Result<Arc<dyn Backend>> {
+    #[cfg(windows)]
+    {
+        Ok(Arc::new(demo::backend(words.unwrap_or(WINDOWS_DEMO))?))
+    }
+    #[cfg(unix)]
+    match words {
+        Some(words) => Ok(Arc::new(demo::backend(words)?)),
+        None => Ok(Arc::new(rbw_desktop_core::RbwBackend::new()?)),
     }
 }
 
@@ -244,6 +257,47 @@ fn log_once(error: &Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn default_windows_start_opens_an_isolated_sample_vault() {
+        let demo = connect_with(None).unwrap();
+        let account = demo
+            .accounts()
+            .unwrap()
+            .into_iter()
+            .find(|account| account.state == rbw_desktop_core::LockState::Unlocked)
+            .expect("the sample vault starts unlocked");
+        assert!(!demo.items(&account.id).unwrap().is_empty());
+        demo.lock(&account.id).unwrap();
+        assert_eq!(demo.items(&account.id), Err(Error::Locked));
+        assert!(
+            connect_with(Some("first-run"))
+                .unwrap()
+                .accounts()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_windows_demo_starts_with_three_unlocked_accounts() {
+        let demo = demo::backend(WINDOWS_DEMO).unwrap();
+        let accounts = demo.accounts().unwrap();
+        assert_eq!(accounts.len(), 3);
+        for account in &accounts {
+            assert_eq!(account.state, rbw_desktop_core::LockState::Unlocked);
+            assert!(!demo.items(&account.id).unwrap().is_empty());
+        }
+        for (i, account) in accounts.iter().enumerate() {
+            assert!(
+                accounts[i + 1..]
+                    .iter()
+                    .all(|other| other.server != account.server),
+                "each account on its own server"
+            );
+        }
+    }
 
     #[test]
     fn each_error_people_meet_has_its_sentence() {

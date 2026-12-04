@@ -22,6 +22,7 @@ use crate::accounts::{self, Accounts};
 use crate::backend;
 use crate::command_line;
 use crate::preferences::{self, Prefs};
+#[cfg(unix)]
 use crate::tray::{self, MenuBar};
 
 const LOCK_AFTER: [u64; 7] = [60, 5 * 60, 15 * 60, 30 * 60, 3600, 4 * 3600, 24 * 3600];
@@ -80,6 +81,7 @@ impl GeneralPage {
             // An account that goes takes its lock timeout's menu with it.
             cx.observe(&Accounts::global(cx), |this, _, cx| this.follow_store(cx)),
         ];
+        #[cfg(unix)]
         let subscriptions = subscriptions
             .into_iter()
             .chain(
@@ -105,7 +107,7 @@ impl GeneralPage {
     /// Reads the command line tool and looks for another rbw again, as
     /// either may have changed in a terminal.
     pub fn refresh_command_line(&mut self, cx: &mut Context<Self>) {
-        if self.tool_busy.is_some() {
+        if cfg!(windows) || self.tool_busy.is_some() {
             return;
         }
         self.tool_task = backend::request(
@@ -347,6 +349,7 @@ impl Render for GeneralPage {
         let lock_group = (!lock_rows.is_empty())
             .then(|| settings_group(several.then(|| "Lock after".into()), lock_rows, cx));
         let preferences = Prefs::global(cx).read(cx).get().clone();
+        #[cfg(unix)]
         let menu_bar_note = if MenuBar::global(cx)
             .is_some_and(|menu_bar| preferences.menu_bar && menu_bar.read(cx).unseen())
         {
@@ -378,6 +381,7 @@ impl Render for GeneralPage {
                     }),
                     cx,
                 ),
+                #[cfg(unix)]
                 setting_row(
                     tray::SETTING,
                     Some(menu_bar_note.into()),
