@@ -7,6 +7,7 @@ use crate::{
 
 pub const PERSONAL: &str = "personal";
 pub const WORK: &str = "work";
+pub const FAMILY: &str = "family";
 
 pub struct DemoAccount {
     pub profile: &'static str,
@@ -579,6 +580,52 @@ fn work() -> DemoAccount {
         email: me,
         server: Server::SelfHosted("https://vault.studio.example".into()),
         recent: vault.ids(&["Studio mail"]),
+        folders: vault.folders,
+        items: vault.items,
+    }
+}
+
+/// The third demo account, which only the demos that ask for it add: a
+/// family vault on bitwarden.eu, sharing some names with the personal one
+/// so a search across accounts shows where each hit comes from.
+pub fn family() -> DemoAccount {
+    let mut vault = Vault::new("c", &["Household", "Kids", "Travel"]);
+    let me = "martin.family@example.com";
+    vault
+        .login("Netflix", Some("Household"), me, "https://www.netflix.com")
+        .favorite();
+    vault.login("Amazon", Some("Household"), me, "https://www.amazon.de");
+    vault.login(
+        "Electricity",
+        Some("Household"),
+        "FM-4410276",
+        "https://energy.example",
+    );
+    vault.login(
+        "School portal",
+        Some("Kids"),
+        "mia.martin",
+        "https://school.example",
+    );
+    vault.login(
+        "Minecraft",
+        Some("Kids"),
+        "mia2014",
+        "https://www.minecraft.net",
+    );
+    vault
+        .login("Deutsche Bahn", Some("Travel"), me, "https://www.bahn.de")
+        .code();
+    vault.login("Airbnb", Some("Travel"), me, "https://www.airbnb.com");
+    vault
+        .add("Wi-Fi", Some("Household"), ItemContent::SecureNote)
+        .notes("Network: Martin-Home
+Password: on the router");
+    DemoAccount {
+        profile: FAMILY,
+        email: me,
+        server: Server::BitwardenEu,
+        recent: vault.ids(&["Netflix", "Wi-Fi"]),
         folders: vault.folders,
         items: vault.items,
     }

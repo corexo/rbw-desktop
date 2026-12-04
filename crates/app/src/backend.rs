@@ -14,16 +14,21 @@ struct Shared(Arc<dyn Backend>);
 
 impl Global for Shared {}
 
-/// Windows runs the in-memory demo. On Unix, setting `RBW_DESKTOP_DEMO`
+/// Windows runs the in-memory demo, by default with its three accounts all
+/// unlocked to use them together. On Unix, setting `RBW_DESKTOP_DEMO`
 /// selects the demo; otherwise connecting asks the installed rbw for its version.
 pub fn connect() -> Result<Arc<dyn Backend>> {
     connect_with(demo::words().as_deref())
 }
 
+/// What the Windows demo starts with when `RBW_DESKTOP_DEMO` asks nothing.
+#[cfg(any(windows, test))]
+const WINDOWS_DEMO: &str = "family,all-unlocked";
+
 fn connect_with(words: Option<&str>) -> Result<Arc<dyn Backend>> {
     #[cfg(windows)]
     {
-        Ok(Arc::new(demo::backend(words.unwrap_or("unlocked"))?))
+        Ok(Arc::new(demo::backend(words.unwrap_or(WINDOWS_DEMO))?))
     }
     #[cfg(unix)]
     match words {
@@ -273,6 +278,25 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_windows_demo_starts_with_three_unlocked_accounts() {
+        let demo = demo::backend(WINDOWS_DEMO).unwrap();
+        let accounts = demo.accounts().unwrap();
+        assert_eq!(accounts.len(), 3);
+        for account in &accounts {
+            assert_eq!(account.state, rbw_desktop_core::LockState::Unlocked);
+            assert!(!demo.items(&account.id).unwrap().is_empty());
+        }
+        for (i, account) in accounts.iter().enumerate() {
+            assert!(
+                accounts[i + 1..]
+                    .iter()
+                    .all(|other| other.server != account.server),
+                "each account on its own server"
+            );
+        }
     }
 
     #[test]

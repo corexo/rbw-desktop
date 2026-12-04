@@ -131,27 +131,7 @@ impl FakeBackend {
         let touch_id = cfg!(target_os = "macos");
         let accounts = demo::accounts()
             .into_iter()
-            .map(|demo| FakeAccount {
-                id: AccountId::new(demo.profile),
-                email: demo.email.to_string(),
-                server: demo.server,
-                state: LockState::Locked,
-                touch_id_ready: false,
-                registered: true,
-                last_use: Instant::now(),
-                last_sync: Some(SystemTime::now() - Duration::from_secs(600)),
-                settings: AccountSettings {
-                    lock_timeout: Duration::from_secs(3600),
-                    touch_id: touch_id.then_some(true),
-                    ssh_confirm: false,
-                },
-                items: demo.items,
-                folders: demo.folders,
-                unlocked_items: HashMap::new(),
-                recent: demo.recent,
-                modified: HashMap::new(),
-                icons: HashMap::new(),
-            })
+            .map(|demo| FakeAccount::from_demo(demo, touch_id))
             .collect();
         Self {
             state: Mutex::new(State {
@@ -182,6 +162,19 @@ impl FakeBackend {
                 next_id: 1,
             }),
         }
+    }
+
+    /// Adds the third demo account, a family one on bitwarden.eu, locked
+    /// like the others, and returns its id.
+    pub fn add_family_account(&self) -> AccountId {
+        let mut state = self.state();
+        let touch_id = state.touch_id;
+        let family = FakeAccount::from_demo(demo::family(), touch_id);
+        let id = family.id.clone();
+        if state.accounts.iter().all(|account| account.id != id) {
+            state.accounts.push(family);
+        }
+        id
     }
 
     /// No accounts, as on a computer where rbw was never set up.
@@ -388,6 +381,32 @@ impl State {
 }
 
 impl FakeAccount {
+    /// A demo account as on a computer it was set up on: registered,
+    /// synced ten minutes ago, and locked.
+    fn from_demo(demo: demo::DemoAccount, touch_id: bool) -> Self {
+        Self {
+            id: AccountId::new(demo.profile),
+            email: demo.email.to_string(),
+            server: demo.server,
+            state: LockState::Locked,
+            touch_id_ready: false,
+            registered: true,
+            last_use: Instant::now(),
+            last_sync: Some(SystemTime::now() - Duration::from_secs(600)),
+            settings: AccountSettings {
+                lock_timeout: Duration::from_secs(3600),
+                touch_id: touch_id.then_some(true),
+                ssh_confirm: false,
+            },
+            items: demo.items,
+            folders: demo.folders,
+            unlocked_items: HashMap::new(),
+            recent: demo.recent,
+            modified: HashMap::new(),
+            icons: HashMap::new(),
+        }
+    }
+
     fn public(&self, touch_id: bool) -> Account {
         Account {
             id: self.id.clone(),
