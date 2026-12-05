@@ -107,7 +107,7 @@ impl GeneralPage {
     /// Reads the command line tool and looks for another rbw again, as
     /// either may have changed in a terminal.
     pub fn refresh_command_line(&mut self, cx: &mut Context<Self>) {
-        if cfg!(windows) || self.tool_busy.is_some() {
+        if self.tool_busy.is_some() {
             return;
         }
         self.tool_task = backend::request(

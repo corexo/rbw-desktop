@@ -5,10 +5,14 @@
 //! account forgets which sites it had.
 
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
+
+#[cfg(windows)]
+use super::Mode as _;
 
 use super::private_dir;
 use crate::{AccountId, WebsiteIcon};
@@ -229,6 +233,7 @@ mod tests {
         cache.put(&parent, "example.com", None);
         assert!(dir.join("profile-../example.com.miss").exists());
         assert!(cache.folder(&AccountId::new("a/b")).is_none());
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;

@@ -9,6 +9,7 @@ mod process;
 
 use std::collections::HashMap;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -71,7 +72,11 @@ impl RbwBackend {
             home.join(".local/bin")
         };
         Ok(Self {
-            command_line: rbw.own().map(|own| Link::new(&folder, own)),
+            // none on Windows, where a link needs an administrator
+            command_line: rbw
+                .own()
+                .filter(|_| cfg!(unix))
+                .map(|own| Link::new(&folder, own)),
             rbw,
             home,
             preferences: dirs.config_dir().join("preferences.json"),
@@ -303,7 +308,31 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// The Unix modes this backend sets, which Windows has no use for: the
+/// app's folders are in the user's own, whose access list already keeps
+/// other users out, and what is made there inherits it.
+#[cfg(windows)]
+trait Mode {
+    fn mode(&mut self, mode: u32) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl Mode for std::fs::OpenOptions {
+    fn mode(&mut self, _mode: u32) -> &mut Self {
+        self
+    }
+}
+
+#[cfg(windows)]
+impl Mode for std::fs::DirBuilder {
+    fn mode(&mut self, _mode: u32) -> &mut Self {
+        self
+    }
 }
 
 // The app's folders, named after APP_ID's parts: macOS names them after the

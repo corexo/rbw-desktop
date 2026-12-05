@@ -3,10 +3,11 @@
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use super::process::{BUNDLED, in_an_app};
+use super::process::{BUNDLED, RBW, in_an_app};
 use crate::{CommandLineTool, Error, Result, ToolState};
 
 /// Runs a shell script as an administrator, asking the person first;
@@ -106,7 +107,11 @@ impl Link {
         if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
             std::fs::remove_file(&self.path)?;
         }
-        std::os::unix::fs::symlink(&self.target, &self.path)
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(&self.target, &self.path);
+        // the backend offers no command line tool on Windows
+        #[cfg(windows)]
+        Err(ErrorKind::Unsupported.into())
     }
 
     /// What `link` does, for a shell run as an administrator: `ln` without
@@ -192,13 +197,16 @@ pub fn first_other(folders: impl IntoIterator<Item = PathBuf>, own: &Path) -> Op
     let own = std::fs::canonicalize(own).ok();
     folders
         .into_iter()
-        .map(|folder| folder.join("rbw"))
+        .map(|folder| folder.join(RBW))
         .find(|rbw| executable(rbw) && std::fs::canonicalize(rbw).ok() != own)
 }
 
 fn executable(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    #[cfg(unix)]
+    let runs = |metadata: &std::fs::Metadata| metadata.permissions().mode() & 0o111 != 0;
+    #[cfg(windows)]
+    let runs = |_: &std::fs::Metadata| true;
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && runs(&metadata))
 }
 
 /// Where a terminal may find an `rbw`: the folders of the app's `PATH`,
@@ -212,7 +220,8 @@ pub fn terminal_folders(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(test)]
+// they make links and scripts
+#[cfg(all(test, unix))]
 mod tests {
     use std::cell::RefCell;
     use std::fs::Permissions;

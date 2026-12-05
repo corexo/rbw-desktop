@@ -717,18 +717,6 @@ impl Render for MainWindow {
             }))
             .children(self.other_rbw.clone())
             .child(self.alerts.clone());
-        #[cfg(windows)]
-        let content = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px(px(12.))
-                    .py(px(4.))
-                    .child("Windows demo · Sample vaults · Unlock with demo"),
-            )
-            .child(div().relative().flex_1().min_h_0().child(content));
         chrome::window_frame(content, window, cx)
     }
 }
