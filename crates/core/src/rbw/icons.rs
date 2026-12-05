@@ -71,7 +71,10 @@ impl IconCache {
         } else {
             format!("profile-{}", account.profile())
         };
-        (!name.contains('/')).then(|| self.dir.join(name))
+        // Windows drops the dots and spaces a name ends with, which would
+        // lead into another profile's folder
+        let other = cfg!(windows) && name.ends_with(['.', ' ']);
+        (!name.contains(['/', '\\']) && !other).then(|| self.dir.join(name))
     }
 
     /// The host's icon, `Some(None)` if the account's server had none, or
@@ -231,7 +234,10 @@ mod tests {
         assert_eq!(cache.get(&account, "github.com"), Some(Some(icon)));
         let parent = AccountId::new("..");
         cache.put(&parent, "example.com", None);
+        #[cfg(unix)]
         assert!(dir.join("profile-../example.com.miss").exists());
+        #[cfg(windows)]
+        assert!(cache.folder(&parent).is_none());
         assert!(cache.folder(&AccountId::new("a/b")).is_none());
         #[cfg(unix)]
         {

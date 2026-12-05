@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! The real backend against a Vaultwarden server, through rbw-ng. Run it
 //! with `crates/core/tests/vaultwarden.sh`, which starts the server, makes
 //! the accounts and sets the variables below; plain `cargo test` skips it.
@@ -323,7 +321,12 @@ fn against_vaultwarden() {
         .find(|item| item.id == created.id)
         .unwrap();
     let icon = backend.website_icon(&id, &github).unwrap();
+    #[cfg(unix)]
     let cache = std::path::PathBuf::from(env("XDG_CACHE_HOME")).join("rbwdesktop/icons/default");
+    // Windows has no variable to move the app's folders with
+    #[cfg(windows)]
+    let cache = std::path::PathBuf::from(env("LOCALAPPDATA"))
+        .join(r"timothefcn\RbwDesktop\cache\icons\default");
     let kept = if icon.is_some() {
         "github.com.icon"
     } else {
