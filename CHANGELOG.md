@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+* Windows x64 preview: the app runs on real vaults with a native rbw-ng,
+  shipped as one folder with `rbw.exe` and `rbw-agent.exe`. The tray icon,
+  the single instance and the command line tool stay Unix-only.
+
 ## [0.1.0] - 2026-11-26
 
 Security hardening, faster syncs and polls with rbw-ng 1.19.0, and smoother
