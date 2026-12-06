@@ -676,8 +676,15 @@ listens on named pipes that only the user's own processes can open, and the
 profiles live in `%APPDATA%\rbw[-profile]` and `%LOCALAPPDATA%\rbw[-profile]`.
 The app's own files are in `%APPDATA%\timothefcn\RbwDesktop`.
 
-Not on Windows yet: the tray icon, the single instance, the command line
-tool's link, an installer and code signing.
+The tray item opens the panel in the corner of the primary display, where
+the taskbar has its tray unless it was moved. A second launch reaches the
+first through a port on this computer, its number in `instance` in the
+cache folder. `crates/app/build.rs` puts `packaging/icon/fastwarden.ico`
+in the .exe, as resource 1, which GPUI's windows and the tray item use;
+only a build on Windows does, so a cross-compiled app has no tray item.
+
+Not on Windows yet: the command line tool's link, an installer and code
+signing.
 
 The core crate and rbw-ng cross-compile from Linux with
 `--target x86_64-pc-windows-gnu` (mingw-w64), which is enough to run

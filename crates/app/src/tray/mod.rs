@@ -1,12 +1,13 @@
 //! The menu bar item: in the macOS menu bar, or in the system tray of Linux
 //! desktops that show StatusNotifierItems, such as KDE Plasma or GNOME with
-//! the AppIndicator extension. A click opens the panel ([`crate::panel`]);
+//! the AppIndicator extension, or in the tray of the Windows taskbar. A click opens the panel ([`crate::panel`]);
 //! its menu has Open Vault, Lock and Quit. It follows the preference to
 //! show it. Where nothing shows it, as on GNOME without the extension, the
 //! app is as it would be without one: closing its last window quits it.
 
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
-#[cfg_attr(not(target_os = "macos"), path = "linux.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod platform;
 
 use futures::StreamExt as _;
@@ -32,7 +33,7 @@ pub enum Event {
     Lock,
     Quit,
     /// Something started or stopped showing the item.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     HostChanged,
 }
 
@@ -187,7 +188,7 @@ impl MenuBar {
             }
             Event::Quit => cx.quit(),
             // Whether something shows the item, which Settings says.
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             Event::HostChanged => cx.notify(),
         }
     }

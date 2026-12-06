@@ -53,8 +53,8 @@ Fastwarden is unofficial. Bitwarden, Inc. doesn't make it or endorse it.
 
 It doesn't do attachments, Sends, passkeys or organization administration
 yet, and it doesn't fill in forms in your browser. Keep the Bitwarden
-browser extension for that. Windows has a preview build, without the tray
-icon and the command line tool.
+browser extension for that. Windows has a preview build, without the command
+line tool.
 
 ## Install
 

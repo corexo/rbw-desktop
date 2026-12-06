@@ -6,10 +6,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
-#[cfg(any(unix, test))]
 use gpui::Bounds;
 use gpui::base::input::{InputEvent, InputState};
 use gpui::{
@@ -73,7 +71,6 @@ const SIZE: gpui::Size<Pixels> = size(px(306.), px(488.));
 const RECENT: usize = 10;
 /// A click on the menu bar item that closed the panel, by taking the
 /// keyboard from it, doesn't open it again straight away.
-#[cfg(unix)]
 const REOPEN_AFTER: Duration = Duration::from_millis(400);
 
 pub fn init(cx: &mut App) {
@@ -109,27 +106,27 @@ pub enum Anchor {
     /// it, above it in the bottom half.
     #[cfg(target_os = "linux")]
     Pointer(Point<Pixels>),
+    /// By the tray, which the taskbar has at its end.
+    #[cfg(windows)]
+    Tray,
     Centered,
 }
 
 #[derive(Default)]
 struct PanelWindow {
     window: Option<AnyWindowHandle>,
-    #[cfg(unix)]
     closed_at: Option<Instant>,
 }
 
 impl Global for PanelWindow {}
 
 /// The panel's window, while it is open.
-#[cfg(unix)]
 pub fn window(cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<PanelWindow>()
         .and_then(|state| state.window)
 }
 
 /// Opens the panel, or closes it if it is open.
-#[cfg(unix)]
 pub fn toggle(anchor: Anchor, cx: &mut App) {
     let state = cx.global::<PanelWindow>();
     if let Some(handle) = state.window {
@@ -165,10 +162,7 @@ pub fn open(anchor: Anchor, cx: &mut App) {
 
 /// Where the panel's top-left corner goes, kept on the display.
 fn origin(anchor: Anchor, cx: &App) -> Option<(Point<Pixels>, Option<DisplayId>)> {
-    #[cfg(unix)]
     let margin = px(8.);
-    #[cfg(windows)]
-    let _ = cx;
     match anchor {
         #[cfg(target_os = "macos")]
         Anchor::Item {
@@ -195,6 +189,14 @@ fn origin(anchor: Anchor, cx: &App) -> Option<(Point<Pixels>, Option<DisplayId>)
             };
             let at = point(at.x - SIZE.width / 2., y);
             Some((keep_on(at, screen, margin), None))
+        }
+        #[cfg(windows)]
+        Anchor::Tray => {
+            // shortcut: the corner of the primary display, where the
+            // taskbar is unless it was moved; then use the icon's place
+            let area = cx.primary_display()?.visible_bounds();
+            let at = point(area.right() - SIZE.width, area.bottom() - SIZE.height);
+            Some((keep_on(at, area, margin), None))
         }
         Anchor::Centered => None,
     }
@@ -223,7 +225,6 @@ fn under_item(item: Bounds<Pixels>, screen: Bounds<Pixels>, margin: Pixels) -> P
 
 /// The panel's corner at `at`, moved as little as needed for the panel to
 /// stay `margin` inside the display.
-#[cfg(any(unix, test))]
 fn keep_on(at: Point<Pixels>, display: Bounds<Pixels>, margin: Pixels) -> Point<Pixels> {
     point(
         at.x.clamp(
@@ -327,10 +328,7 @@ impl QuickPanel {
         cx.on_release(|_, cx| {
             let state = cx.global_mut::<PanelWindow>();
             state.window = None;
-            #[cfg(unix)]
-            {
-                state.closed_at = Some(Instant::now());
-            }
+            state.closed_at = Some(Instant::now());
         })
         .detach();
         let mut this = Self {

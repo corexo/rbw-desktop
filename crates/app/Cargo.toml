@@ -30,4 +30,10 @@ ksni = { version = "0.3.7", default-features = false, features = ["async-io"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3"
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
 tray-icon = { version = "0.26.1", default-features = false }
+
+# Puts the app's icon in its .exe.
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }

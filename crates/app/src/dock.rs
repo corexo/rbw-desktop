@@ -5,7 +5,6 @@
 
 use gpui::App;
 
-#[cfg(unix)]
 use crate::{panel, tray};
 
 /// Before a window opens: in the Dock, with the app's menus.
@@ -16,15 +15,11 @@ pub fn show() {
 /// After a window closed: out of the Dock if the menu bar item, with or
 /// without its panel, is all that is left. Not while the item itself is
 /// being updated, since this asks whether it shows.
-#[cfg(unix)]
 pub fn follow(cx: &App) {
     let panel = panel::window(cx);
     let has_windows = cx.windows().into_iter().any(|window| Some(window) != panel);
     set(has_windows || !tray::keeps_app_running(cx));
 }
-
-#[cfg(windows)]
-pub fn follow(_: &App) {}
 
 #[cfg(target_os = "macos")]
 fn set(shown: bool) {

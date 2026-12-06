@@ -1,12 +1,16 @@
 //! One copy of the app at a time: launching it again brings forward the
 //! one that runs, through a socket in the session folder, which only this
-//! user can reach. A lock file says which copy runs, so that two launches
+//! user can reach. Windows has a port on this computer instead, its number
+//! in that folder: all that anything reaching it can do is show the window. A lock file says which copy runs, so that two launches
 //! at once can't both start. The demo runs beside it.
 
 use std::fs::{File, TryLockError};
 use std::io::Write as _;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+#[cfg(windows)]
+use std::net::TcpListener as Listener;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener as Listener;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -26,7 +30,7 @@ pub enum Claim {
 
 pub struct Instance {
     lock: File,
-    listener: UnixListener,
+    listener: Listener,
     socket: PathBuf,
 }
 
@@ -44,7 +48,13 @@ pub fn claim() -> Claim {
         return Claim::Alone;
     };
     let socket = dir.join("instance");
-    let lock = match File::create(dir.join("instance.lock")) {
+    // not truncated: the copy that runs has it locked
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("instance.lock"));
+    let lock = match lock {
         Ok(lock) => lock,
         Err(error) => {
             log::warn!("the instance lock: {error}");
@@ -55,7 +65,7 @@ pub fn claim() -> Claim {
         Ok(()) => {
             // A copy that ended without cleaning up left its socket.
             std::fs::remove_file(&socket).ok();
-            match UnixListener::bind(&socket) {
+            match bind(&socket) {
                 Ok(listener) => Claim::First(Instance {
                     lock,
                     listener,
@@ -71,7 +81,7 @@ pub fn claim() -> Claim {
         Err(TryLockError::WouldBlock) => {
             let step = Duration::from_millis(100);
             for _ in 0..STARTING.as_millis() / step.as_millis() {
-                if UnixStream::connect(&socket)
+                if connect(&socket)
                     .and_then(|mut stream| stream.write_all(b"show\n"))
                     .is_ok()
                 {
@@ -86,6 +96,31 @@ pub fn claim() -> Claim {
             Claim::Alone
         }
     }
+}
+
+#[cfg(unix)]
+fn bind(socket: &Path) -> std::io::Result<Listener> {
+    Listener::bind(socket)
+}
+
+#[cfg(unix)]
+fn connect(socket: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    std::os::unix::net::UnixStream::connect(socket)
+}
+
+#[cfg(windows)]
+fn bind(socket: &Path) -> std::io::Result<Listener> {
+    let listener = Listener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    std::fs::write(socket, listener.local_addr()?.port().to_string())?;
+    Ok(listener)
+}
+
+#[cfg(windows)]
+fn connect(socket: &Path) -> std::io::Result<std::net::TcpStream> {
+    let port = std::fs::read_to_string(socket)?
+        .parse()
+        .map_err(std::io::Error::other)?;
+    std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
 }
 
 /// Shows the main window each time the app is launched again, and removes
