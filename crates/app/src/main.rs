@@ -1,5 +1,7 @@
 mod accounts;
 mod alerts;
+#[cfg(windows)]
+mod autostart;
 mod backend;
 mod clipboard;
 mod command_line;
@@ -131,7 +133,16 @@ fn connected(backend: rbw_desktop_core::Result<Arc<dyn Backend>>, cx: &mut App) 
     match missing {
         None if demo::wants("panel") => panel::open(panel::Anchor::Centered, cx),
         // Where the window was last comes with the preferences.
-        None => preferences::when_read(cx, |cx| open_windows(None, cx)),
+        None => preferences::when_read(cx, |cx| {
+            // Started as the user signed in: the tray item is enough.
+            #[cfg(windows)]
+            if std::env::args().any(|argument| argument == autostart::ARGUMENT)
+                && preferences::Prefs::global(cx).read(cx).get().menu_bar
+            {
+                return;
+            }
+            open_windows(None, cx)
+        }),
         missing => open_windows(missing, cx),
     }
 }

@@ -1,19 +1,23 @@
 //! The item in the tray of the Windows taskbar, through tray-icon: the
 //! app's icon, and its menu on a right-click. A left click opens the panel
-//! in the tray's corner of the screen.
+//! by the item.
 
 use futures::channel::mpsc::UnboundedSender;
-use gpui::{App, Task};
+use gpui::{App, Bounds, DisplayId, Task, point, px, size};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{MouseButton, MouseButtonState, Rect, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use rbw_desktop_core::APP_NAME;
 
 use super::Event;
 use crate::panel::Anchor;
 
-/// A left click on the item.
-pub struct Click;
+/// A left click on the item, with where the item is, in the pixels of the
+/// whole desktop.
+pub struct Click(Rect);
 
 pub struct Item {
     _icon: TrayIcon,
@@ -46,10 +50,11 @@ impl Item {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                rect,
                 ..
             } = event
             {
-                clicks.unbounded_send(Event::Toggle(Click)).ok();
+                clicks.unbounded_send(Event::Toggle(Click(rect))).ok();
             }
         }));
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
@@ -79,7 +84,35 @@ impl Item {
         self.lock.set_enabled(can_lock);
     }
 
-    pub fn anchor(&self, _: Click, _: &mut App) -> Anchor {
-        Anchor::Tray
+    pub fn anchor(&self, click: Click, _: &mut App) -> Anchor {
+        place(click.0).unwrap_or(Anchor::Centered)
     }
+}
+
+/// The item as GPUI places windows on its display: in that display's
+/// points, which are its pixels over its scale.
+fn place(rect: Rect) -> Option<Anchor> {
+    let (x, y) = (rect.position.x, rect.position.y);
+    let centre = POINT {
+        x: (x + f64::from(rect.size.width) / 2.) as i32,
+        y: (y + f64::from(rect.size.height) / 2.) as i32,
+    };
+    // SAFETY: both only read their arguments, and write the two numbers
+    let monitor = unsafe { MonitorFromPoint(centre, MONITOR_DEFAULTTONEAREST) };
+    let (mut dpi, mut dpi_y) = (0, 0);
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) } != 0 {
+        return None;
+    }
+    let scale = dpi as f32 / 96.;
+    Some(Anchor::Tray {
+        item: Bounds::new(
+            point(px(x as f32 / scale), px(y as f32 / scale)),
+            size(
+                px(rect.size.width as f32 / scale),
+                px(rect.size.height as f32 / scale),
+            ),
+        ),
+        // GPUI's displays are the monitors' handles
+        display: DisplayId::new(monitor as usize as u64),
+    })
 }

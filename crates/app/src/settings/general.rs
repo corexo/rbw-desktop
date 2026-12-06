@@ -50,6 +50,9 @@ pub struct GeneralPage {
     tool_problem: Option<&'static str>,
     other_rbw: Option<OtherRbw>,
     tool_task: Task<()>,
+    /// Whether the app starts as the user signs in.
+    #[cfg(windows)]
+    autostart: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -95,6 +98,8 @@ impl GeneralPage {
             tool_problem: None,
             other_rbw: None,
             tool_task: Task::ready(()),
+            #[cfg(windows)]
+            autostart: crate::autostart::enabled(),
             _subscriptions: subscriptions,
         };
         this.follow_store(cx);
@@ -386,6 +391,24 @@ impl Render for GeneralPage {
                             preferences::update(cx, move |preferences| preferences.menu_bar = on)
                         },
                     ),
+                    cx,
+                ),
+                #[cfg(windows)]
+                setting_row(
+                    "Start when you sign in",
+                    Some("In the tray, without a window.".into()),
+                    switch("autostart", self.autostart, "Start when you sign in").on_change({
+                        let page = cx.entity();
+                        move |on, _, cx| {
+                            page.update(cx, |page, cx| {
+                                match crate::autostart::set(on) {
+                                    Ok(()) => page.autostart = on,
+                                    Err(error) => log::warn!("starting at sign-in: {error}"),
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
                     cx,
                 ),
             ],

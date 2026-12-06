@@ -34,6 +34,10 @@ objc2-foundation = "0.3"
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 tray-icon = { version = "0.26.1", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# Which display the tray item is on, and its scale.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
+
 # Puts the app's icon in its .exe.
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }

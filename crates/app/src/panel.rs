@@ -1,7 +1,7 @@
 //! The menu bar item's panel: the items used last, with a search through
 //! the whole vault, and the generator, with Open Vault and Lock under them.
-//! On macOS it hangs from the menu bar; elsewhere it is a small window near
-//! the pointer, or centred. It shows the account the main window shows,
+//! On macOS it hangs from the menu bar and on Windows it is by the tray
+//! item; elsewhere it is a small window near the pointer, or centred. It shows the account the main window shows,
 //! and closes on Escape or when it loses the keyboard.
 
 use std::collections::HashMap;
@@ -106,9 +106,12 @@ pub enum Anchor {
     /// it, above it in the bottom half.
     #[cfg(target_os = "linux")]
     Pointer(Point<Pixels>),
-    /// By the tray, which the taskbar has at its end.
+    /// By the tray item, placed as its display counts.
     #[cfg(windows)]
-    Tray,
+    Tray {
+        item: Bounds<Pixels>,
+        display: DisplayId,
+    },
     Centered,
 }
 
@@ -191,12 +194,17 @@ fn origin(anchor: Anchor, cx: &App) -> Option<(Point<Pixels>, Option<DisplayId>)
             Some((keep_on(at, screen, margin), None))
         }
         #[cfg(windows)]
-        Anchor::Tray => {
-            // shortcut: the corner of the primary display, where the
-            // taskbar is unless it was moved; then use the icon's place
-            let area = cx.primary_display()?.visible_bounds();
-            let at = point(area.right() - SIZE.width, area.bottom() - SIZE.height);
-            Some((keep_on(at, area, margin), None))
+        Anchor::Tray { item, display } => {
+            // off the taskbar, which the display's free part leaves out
+            let area = cx.find_display(display)?.visible_bounds();
+            let above = item.top() - SIZE.height - margin;
+            let y = if above >= area.top() {
+                above
+            } else {
+                item.bottom() + margin
+            };
+            let at = point(item.center().x - SIZE.width / 2., y);
+            Some((keep_on(at, area, margin), Some(display)))
         }
         Anchor::Centered => None,
     }

@@ -676,8 +676,10 @@ listens on named pipes that only the user's own processes can open, and the
 profiles live in `%APPDATA%\rbw[-profile]` and `%LOCALAPPDATA%\rbw[-profile]`.
 The app's own files are in `%APPDATA%\timothefcn\RbwDesktop`.
 
-The tray item opens the panel in the corner of the primary display, where
-the taskbar has its tray unless it was moved. A second launch reaches the
+The tray item opens the panel by itself, a window without a title bar or
+a place in the taskbar. "Start when you sign in" in Settings is a value in
+the registry's `Run` key of the user, which starts the app with
+`--background`: no window, while the tray item is on. A second launch reaches the
 first through a port on this computer, its number in `instance` in the
 cache folder. `crates/app/build.rs` puts `packaging/icon/fastwarden.ico`
 in the .exe, as resource 1, which GPUI's windows and the tray item use;

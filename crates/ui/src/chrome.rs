@@ -93,7 +93,9 @@ pub fn panel_options(
     cx: &App,
 ) -> WindowOptions {
     let macos = cfg!(target_os = "macos");
-    let (size, origin) = if macos || cfg!(target_os = "windows") {
+    // No title bar and no place in the taskbar, as what a tray shows.
+    let popup = macos || cfg!(target_os = "windows");
+    let (size, origin) = if popup {
         (size, origin)
     } else {
         let frame = point(FRAME_INSET, FRAME_INSET);
@@ -113,16 +115,16 @@ pub fn panel_options(
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display,
-        titlebar: (!macos).then(|| TitlebarOptions {
+        titlebar: (!popup).then(|| TitlebarOptions {
             title: Some(title.to_string().into()),
             ..Default::default()
         }),
-        kind: if macos {
+        kind: if popup {
             gpui::WindowKind::PopUp
         } else {
             gpui::WindowKind::Normal
         },
-        is_movable: !macos,
+        is_movable: !popup,
         is_resizable: false,
         is_minimizable: false,
         window_background: window_background(),
