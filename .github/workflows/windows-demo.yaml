@@ -1,0 +1,73 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [wt-FW-5, develop, main]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-demo-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_BACKTRACE: 1
+
+defaults:
+  run:
+    working-directory: rbw-desktop
+
+jobs:
+  demo:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: rbw-desktop
+          persist-credentials: false
+      - uses: ./rbw-desktop/.github/actions/setup
+      # rbw-ng runs on Windows in this fork only, until it is merged there
+      - name: The rbw-ng revision for Windows
+        id: rbw-ng
+        shell: bash
+        run: echo "revision=$(cat packaging/rbw-ng-windows-revision)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: corexo/rbw-ng
+          ref: ${{ steps.rbw-ng.outputs.revision }}
+          path: rbw-ng
+          persist-credentials: false
+      # A debug build compiles its shaders at run time from the build host's
+      # cargo registry, so it opens no window anywhere else: ship release.
+      - name: Build the app
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p rbw-desktop
+      - name: Build rbw and rbw-agent
+        working-directory: rbw-ng
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bins
+      - name: Test the app
+        run: cargo test --locked --target x86_64-pc-windows-msvc --workspace --features headless-tests
+      - name: Test rbw-ng
+        working-directory: rbw-ng
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+      # One folder: the app finds the rbw beside it, and rbw its agent.
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p target/packages/Fastwarden
+          cp target/x86_64-pc-windows-msvc/release/rbw-desktop.exe target/packages/Fastwarden/Fastwarden.exe
+          cp ../rbw-ng/target/x86_64-pc-windows-msvc/release/{rbw,rbw-agent}.exe target/packages/Fastwarden/
+          RBW_PROFILE=ci-smoke target/packages/Fastwarden/rbw.exe --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Fastwarden-Windows-x64
+          path: rbw-desktop/target/packages/Fastwarden
+          if-no-files-found: error
+          retention-days: 14

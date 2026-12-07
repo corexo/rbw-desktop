@@ -2,7 +2,7 @@
 //! sidebar, under a transparent title bar. On Linux the app draws its own
 //! frame, GNOME-style: rounded corners, a hairline edge, a shadow it can be
 //! resized from, header bars to drag it by, and the window buttons the desktop
-//! asks for.
+//! asks for. Windows uses the native title bar and resize frame.
 
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, Decorations, Div, ElementId, HitboxBehavior,
@@ -36,6 +36,24 @@ pub fn corner_radius(window: &Window, cx: &App) -> Pixels {
 /// holds its shadow.
 const FRAME_INSET: Pixels = px(12.);
 
+fn window_background() -> WindowBackgroundAppearance {
+    if cfg!(target_os = "windows") {
+        WindowBackgroundAppearance::Opaque
+    } else if cfg!(target_os = "macos") {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Transparent
+    }
+}
+
+fn decorations() -> WindowDecorations {
+    if cfg!(target_os = "windows") {
+        WindowDecorations::Server
+    } else {
+        WindowDecorations::Client
+    }
+}
+
 /// Options for an app window of `size`, with the platform's chrome.
 pub fn window_options(
     title: &str,
@@ -48,19 +66,15 @@ pub fn window_options(
         window_min_size: Some(min),
         titlebar: Some(TitlebarOptions {
             title: Some(title.to_string().into()),
-            appears_transparent: true,
-            traffic_light_position: Some(TRAFFIC_LIGHTS),
+            appears_transparent: !cfg!(target_os = "windows"),
+            traffic_light_position: cfg!(target_os = "macos").then_some(TRAFFIC_LIGHTS),
         }),
         // macOS: the window lets the system's materials under GPUI's view
         // through, and blurs what is behind it where none is, as while one
         // screen replaces another. Linux: the drawn frame's rounded corners
         // and shadow need a see-through window.
-        window_background: if cfg!(target_os = "macos") {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Transparent
-        },
-        window_decorations: Some(WindowDecorations::Client),
+        window_background: window_background(),
+        window_decorations: Some(decorations()),
         ..Default::default()
     }
 }
@@ -79,7 +93,9 @@ pub fn panel_options(
     cx: &App,
 ) -> WindowOptions {
     let macos = cfg!(target_os = "macos");
-    let (size, origin) = if macos {
+    // No title bar and no place in the taskbar, as what a tray shows.
+    let popup = macos || cfg!(target_os = "windows");
+    let (size, origin) = if popup {
         (size, origin)
     } else {
         let frame = point(FRAME_INSET, FRAME_INSET);
@@ -99,24 +115,20 @@ pub fn panel_options(
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display,
-        titlebar: (!macos).then(|| TitlebarOptions {
+        titlebar: (!popup).then(|| TitlebarOptions {
             title: Some(title.to_string().into()),
             ..Default::default()
         }),
-        kind: if macos {
+        kind: if popup {
             gpui::WindowKind::PopUp
         } else {
             gpui::WindowKind::Normal
         },
-        is_movable: !macos,
+        is_movable: !popup,
         is_resizable: false,
         is_minimizable: false,
-        window_background: if macos {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Transparent
-        },
-        window_decorations: Some(WindowDecorations::Client),
+        window_background: window_background(),
+        window_decorations: Some(decorations()),
         ..Default::default()
     }
 }
@@ -251,7 +263,7 @@ pub fn drag_region(
 ) -> Stateful<Div> {
     let id = id.into();
     let element = element.id(id.clone());
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
         return element;
     }
     let pressed = window.use_keyed_state((id, "drag"), cx, |_, _| false);

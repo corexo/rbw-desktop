@@ -661,6 +661,41 @@ Escape in the vault empties the search, then leaves its field.
   field).
 - `Window::set_native_titlebar_visibility` exists only on macOS.
 
+## Windows
+
+The Windows build is a preview. The `Windows x64` workflow builds the app for
+`x86_64-pc-windows-msvc` in release mode (a debug build compiles its shaders
+at run time from the build host's cargo registry and opens no window anywhere
+else) and uploads the artifact `Fastwarden-Windows-x64`: one folder with
+`Fastwarden.exe`, `rbw.exe` and `rbw-agent.exe`. The app runs the `rbw.exe`
+beside it; unpack the folder anywhere and start `Fastwarden.exe`.
+
+rbw-ng runs on Windows in the fork `corexo/rbw-ng` (branch `windows`) only,
+at the revision in `packaging/rbw-ng-windows-revision`. There the agent
+listens on named pipes that only the user's own processes can open, and the
+profiles live in `%APPDATA%\rbw[-profile]` and `%LOCALAPPDATA%\rbw[-profile]`.
+The app's own files are in `%APPDATA%\timothefcn\RbwDesktop`.
+
+The tray item opens the panel by itself, a window without a title bar or
+a place in the taskbar. "Start when you sign in" in Settings is a value in
+the registry's `Run` key of the user, which starts the app with
+`--background`: no window, while the tray item is on. A second launch reaches the
+first through a port on this computer, its number in `instance` in the
+cache folder. `crates/app/build.rs` puts `packaging/icon/fastwarden.ico`
+in the .exe, as resource 1, which GPUI's windows and the tray item use;
+only a build on Windows does, so a cross-compiled app has no tray item.
+
+Not on Windows yet: the command line tool's link, an installer and code
+signing.
+
+The core crate and rbw-ng cross-compile from Linux with
+`--target x86_64-pc-windows-gnu` (mingw-w64), which is enough to run
+`rbw.exe` and the backend's test against Vaultwarden on a Windows machine:
+build `cargo test -p rbw-desktop-core --test vaultwarden --no-run` for that
+target and run it with the variables `crates/core/tests/vaultwarden.sh`
+sets. It uses the real profile folders of the user it runs as, so only run
+it where rbw has no accounts.
+
 ## macOS
 
 The macOS-only code is small and type-checked from Linux by

@@ -1,17 +1,18 @@
 //! The menu bar item's panel: the items used last, with a search through
 //! the whole vault, and the generator, with Open Vault and Lock under them.
-//! On macOS it hangs from the menu bar; elsewhere it is a small window near
-//! the pointer, or centred. It shows the account the main window shows,
+//! On macOS it hangs from the menu bar and on Windows it is by the tray
+//! item; elsewhere it is a small window near the pointer, or centred. It shows the account the main window shows,
 //! and closes on Escape or when it loses the keyboard.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui::Bounds;
 use gpui::base::input::{InputEvent, InputState};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity,
-    FocusHandle, Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, KeyBinding,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, DisplayId, Entity, FocusHandle,
+    Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString, Styled as _,
     Subscription, Task, UniformListScrollHandle, Window, WindowOptions, actions, div, point,
     prelude::FluentBuilder as _, px, size, uniform_list,
@@ -103,8 +104,14 @@ pub enum Anchor {
     },
     /// Where the pointer was, on the whole screen: the panel opens next to
     /// it, above it in the bottom half.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     Pointer(Point<Pixels>),
+    /// By the tray item, placed as its display counts.
+    #[cfg(windows)]
+    Tray {
+        item: Bounds<Pixels>,
+        display: DisplayId,
+    },
     Centered,
 }
 
@@ -170,7 +177,7 @@ fn origin(anchor: Anchor, cx: &App) -> Option<(Point<Pixels>, Option<DisplayId>)
             let display = cx.find_display(display)?.id();
             Some((under_item(item, screen, margin), Some(display)))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         Anchor::Pointer(at) => {
             let display = cx
                 .displays()
@@ -185,6 +192,19 @@ fn origin(anchor: Anchor, cx: &App) -> Option<(Point<Pixels>, Option<DisplayId>)
             };
             let at = point(at.x - SIZE.width / 2., y);
             Some((keep_on(at, screen, margin), None))
+        }
+        #[cfg(windows)]
+        Anchor::Tray { item, display } => {
+            // off the taskbar, which the display's free part leaves out
+            let area = cx.find_display(display)?.visible_bounds();
+            let above = item.top() - SIZE.height - margin;
+            let y = if above >= area.top() {
+                above
+            } else {
+                item.bottom() + margin
+            };
+            let at = point(item.center().x - SIZE.width / 2., y);
+            Some((keep_on(at, area, margin), Some(display)))
         }
         Anchor::Centered => None,
     }
@@ -214,15 +234,12 @@ fn under_item(item: Bounds<Pixels>, screen: Bounds<Pixels>, margin: Pixels) -> P
 /// The panel's corner at `at`, moved as little as needed for the panel to
 /// stay `margin` inside the display.
 fn keep_on(at: Point<Pixels>, display: Bounds<Pixels>, margin: Pixels) -> Point<Pixels> {
+    // not clamp: on a display smaller than the panel it panics; the top left stays on it
     point(
-        at.x.clamp(
-            display.left() + margin,
-            display.right() - SIZE.width - margin,
-        ),
-        at.y.clamp(
-            display.top() + margin,
-            display.bottom() - SIZE.height - margin,
-        ),
+        at.x.min(display.right() - SIZE.width - margin)
+            .max(display.left() + margin),
+        at.y.min(display.bottom() - SIZE.height - margin)
+            .max(display.top() + margin),
     )
 }
 
@@ -1663,6 +1680,15 @@ impl Render for QuickPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_smaller_than_the_panel_keeps_its_top_left() {
+        let small = Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(300.)));
+        assert_eq!(
+            keep_on(point(px(100.), px(100.)), small, px(8.)),
+            point(px(8.), px(8.))
+        );
+    }
 
     #[test]
     fn rows_offer_what_their_items_have() {

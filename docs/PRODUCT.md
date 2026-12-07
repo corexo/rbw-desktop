@@ -178,7 +178,8 @@ find a password, copy it and save a new one without reading anything.
 
 * No quick-access palette or global hotkey for now.
 * No browser autofill: that stays with the Bitwarden browser extension.
-* No Windows build while rbw-ng is Unix-only.
+* Windows is a preview from CI, on a fork of rbw-ng until its Windows port is
+  merged there: no installer or command line tool yet.
 * Attachments, Sends, passkeys and organization administration are out of
   scope until rbw-ng supports them.
 

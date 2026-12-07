@@ -1,6 +1,6 @@
 //! The backend of rbw-desktop. [`Backend`] is everything the interface asks
 //! of rbw: accounts, locking, the vault, the generator, settings and the SSH
-//! agent. [`RbwBackend`] implements it with rbw-ng's command line, and
+//! agent. On Unix, `RbwBackend` implements it with rbw-ng's command line, and
 //! [`FakeBackend`] with demo data.
 //!
 //! Every method blocks until it is done, some on the network, so call them
@@ -41,7 +41,9 @@ pub use item::{
     Card, CustomField, FieldValue, Folder, FolderId, Identity, Item, ItemContent, ItemData, ItemId,
     ItemKind, ItemSummary, Login, Revision, SshKey, UriMatch, VerificationCode, Website,
 };
-pub use rbw::{RBW_ENV, REQUIRED_RBW, RbwBackend, session_dir};
+/// Minimum rbw-ng release supported by the Unix backend.
+pub const REQUIRED_RBW: &str = "1.19.0";
+pub use rbw::{RBW_ENV, RbwBackend, session_dir};
 pub use secret::Secret;
 pub use settings::{Preferences, SortOrder, WindowPlace};
 pub use ssh::{SshAgentStatus, SshKeySummary, SshService, SshUses};

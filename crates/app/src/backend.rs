@@ -246,6 +246,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_demo_can_start_with_three_unlocked_accounts() {
+        let demo = demo::backend("family,all-unlocked").unwrap();
+        let accounts = demo.accounts().unwrap();
+        assert_eq!(accounts.len(), 3);
+        for account in &accounts {
+            assert_eq!(account.state, rbw_desktop_core::LockState::Unlocked);
+            assert!(!demo.items(&account.id).unwrap().is_empty());
+        }
+        for (i, account) in accounts.iter().enumerate() {
+            assert!(
+                accounts[i + 1..]
+                    .iter()
+                    .all(|other| other.server != account.server),
+                "each account on its own server"
+            );
+        }
+    }
+
+    #[test]
     fn each_error_people_meet_has_its_sentence() {
         let generic = describe(&Error::Other(String::new()));
         let errors = [

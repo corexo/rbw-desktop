@@ -1,5 +1,10 @@
+// No console window beside the app on Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod accounts;
 mod alerts;
+#[cfg(windows)]
+mod autostart;
 mod backend;
 mod clipboard;
 mod command_line;
@@ -54,8 +59,7 @@ actions!(
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
-    let demo = demo::words().is_some();
-    let instance = if demo {
+    let instance = if demo::words().is_some() {
         None
     } else {
         match instance::claim() {
@@ -91,7 +95,8 @@ fn main() {
         // ask it once that update is over.
         cx.on_window_closed(|cx, _| {
             cx.defer(|cx| {
-                if cx.windows().is_empty() && !tray::keeps_app_running(cx) {
+                let keep_running = tray::keeps_app_running(cx);
+                if cx.windows().is_empty() && !keep_running {
                     cx.quit();
                 } else {
                     dock::follow(cx);
@@ -131,7 +136,16 @@ fn connected(backend: rbw_desktop_core::Result<Arc<dyn Backend>>, cx: &mut App) 
     match missing {
         None if demo::wants("panel") => panel::open(panel::Anchor::Centered, cx),
         // Where the window was last comes with the preferences.
-        None => preferences::when_read(cx, |cx| open_windows(None, cx)),
+        None => preferences::when_read(cx, |cx| {
+            // Started as the user signed in: the tray item is enough.
+            #[cfg(windows)]
+            if std::env::args().any(|argument| argument == autostart::ARGUMENT)
+                && preferences::Prefs::global(cx).read(cx).get().menu_bar
+            {
+                return;
+            }
+            open_windows(None, cx)
+        }),
         missing => open_windows(missing, cx),
     }
 }

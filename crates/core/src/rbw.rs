@@ -9,6 +9,7 @@ mod process;
 
 use std::collections::HashMap;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -30,9 +31,6 @@ use crate::{
 
 /// How many recently used items each account keeps.
 const RECENT: usize = 20;
-
-/// The rbw-ng release with everything this backend uses.
-pub const REQUIRED_RBW: &str = "1.19.0";
 
 pub struct RbwBackend {
     rbw: Rbw,
@@ -58,7 +56,7 @@ const ICONS_OFF: u8 = 1;
 const ICONS_ON: u8 = 2;
 
 impl RbwBackend {
-    /// Finds an `rbw` that is [`REQUIRED_RBW`] or later: the one in
+    /// Finds an `rbw` that is [`crate::REQUIRED_RBW`] or later: the one in
     /// [`RBW_ENV`], else the one bundled with this program, else, for a
     /// build without one, the one on `PATH`.
     pub fn new() -> Result<Self> {
@@ -74,7 +72,11 @@ impl RbwBackend {
             home.join(".local/bin")
         };
         Ok(Self {
-            command_line: rbw.own().map(|own| Link::new(&folder, own)),
+            // none on Windows, where a link needs an administrator
+            command_line: rbw
+                .own()
+                .filter(|_| cfg!(unix))
+                .map(|own| Link::new(&folder, own)),
             rbw,
             home,
             preferences: dirs.config_dir().join("preferences.json"),
@@ -306,7 +308,31 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// The Unix modes this backend sets, which Windows has no use for: the
+/// app's folders are in the user's own, whose access list already keeps
+/// other users out, and what is made there inherits it.
+#[cfg(windows)]
+trait Mode {
+    fn mode(&mut self, mode: u32) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl Mode for std::fs::OpenOptions {
+    fn mode(&mut self, _mode: u32) -> &mut Self {
+        self
+    }
+}
+
+#[cfg(windows)]
+impl Mode for std::fs::DirBuilder {
+    fn mode(&mut self, _mode: u32) -> &mut Self {
+        self
+    }
 }
 
 // The app's folders, named after APP_ID's parts: macOS names them after the
