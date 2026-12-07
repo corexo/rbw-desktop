@@ -99,7 +99,8 @@ impl GeneralPage {
             other_rbw: None,
             tool_task: Task::ready(()),
             #[cfg(windows)]
-            autostart: crate::autostart::enabled(),
+            // the demo leaves the real start at sign-in alone
+            autostart: crate::demo::words().is_none() && crate::autostart::enabled(),
             _subscriptions: subscriptions,
         };
         this.follow_store(cx);
@@ -401,7 +402,12 @@ impl Render for GeneralPage {
                         let page = cx.entity();
                         move |on, _, cx| {
                             page.update(cx, |page, cx| {
-                                match crate::autostart::set(on) {
+                                let set = if crate::demo::words().is_some() {
+                                    Ok(())
+                                } else {
+                                    crate::autostart::set(on)
+                                };
+                                match set {
                                     Ok(()) => page.autostart = on,
                                     Err(error) => log::warn!("starting at sign-in: {error}"),
                                 }

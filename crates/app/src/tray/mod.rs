@@ -141,7 +141,13 @@ impl MenuBar {
                         this.item = Some(item);
                         this.follow_accounts(cx);
                     }
-                    Err(error) => log::info!("no menu bar item: {error}"),
+                    Err(error) => {
+                        log::info!("no menu bar item: {error}");
+                        // started in the background for it: a window, or nothing reaches the app
+                        if cx.windows().is_empty() {
+                            crate::window::with_main_window(cx, |_, _, _| {});
+                        }
+                    }
                 }
                 cx.notify();
             })

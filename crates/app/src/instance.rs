@@ -1,7 +1,8 @@
 //! One copy of the app at a time: launching it again brings forward the
 //! one that runs, through a socket in the session folder, which only this
 //! user can reach. Windows has a port on this computer instead, its number
-//! in that folder: all that anything reaching it can do is show the window. A lock file says which copy runs, so that two launches
+//! in that folder with a secret that a launch must send: any other user can
+//! reach the port, not the folder. A lock file says which copy runs, so that two launches
 //! at once can't both start. The demo runs beside it.
 
 use std::fs::{File, TryLockError};
@@ -31,6 +32,8 @@ pub enum Claim {
 pub struct Instance {
     lock: File,
     listener: Listener,
+    /// What a launch sends to be let in.
+    hello: String,
     socket: PathBuf,
 }
 
@@ -66,9 +69,10 @@ pub fn claim() -> Claim {
             // A copy that ended without cleaning up left its socket.
             std::fs::remove_file(&socket).ok();
             match bind(&socket) {
-                Ok(listener) => Claim::First(Instance {
+                Ok((listener, hello)) => Claim::First(Instance {
                     lock,
                     listener,
+                    hello,
                     socket,
                 }),
                 Err(error) => {
@@ -82,7 +86,9 @@ pub fn claim() -> Claim {
             let step = Duration::from_millis(100);
             for _ in 0..STARTING.as_millis() / step.as_millis() {
                 if connect(&socket)
-                    .and_then(|mut stream| stream.write_all(b"show\n"))
+                    .and_then(|(mut stream, hello)| {
+                        stream.write_all(format!("{hello}\n").as_bytes())
+                    })
                     .is_ok()
                 {
                     return Claim::HandedOver;
@@ -99,28 +105,53 @@ pub fn claim() -> Claim {
 }
 
 #[cfg(unix)]
-fn bind(socket: &Path) -> std::io::Result<Listener> {
-    Listener::bind(socket)
+fn bind(socket: &Path) -> std::io::Result<(Listener, String)> {
+    Ok((Listener::bind(socket)?, "show".into()))
 }
 
 #[cfg(unix)]
-fn connect(socket: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
-    std::os::unix::net::UnixStream::connect(socket)
+fn connect(socket: &Path) -> std::io::Result<(std::os::unix::net::UnixStream, String)> {
+    Ok((
+        std::os::unix::net::UnixStream::connect(socket)?,
+        "show".into(),
+    ))
 }
 
 #[cfg(windows)]
-fn bind(socket: &Path) -> std::io::Result<Listener> {
+fn bind(socket: &Path) -> std::io::Result<(Listener, String)> {
+    use std::hash::{BuildHasher as _, RandomState};
     let listener = Listener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-    std::fs::write(socket, listener.local_addr()?.port().to_string())?;
-    Ok(listener)
+    // RandomState is seeded from the system's random numbers
+    let secret = format!(
+        "{:016x}{:016x}",
+        RandomState::new().hash_one(0),
+        RandomState::new().hash_one(1)
+    );
+    let port = listener.local_addr()?.port();
+    std::fs::write(socket, format!("{port} {secret}"))?;
+    Ok((listener, secret))
 }
 
 #[cfg(windows)]
-fn connect(socket: &Path) -> std::io::Result<std::net::TcpStream> {
-    let port = std::fs::read_to_string(socket)?
-        .parse()
-        .map_err(std::io::Error::other)?;
-    std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+fn connect(socket: &Path) -> std::io::Result<(std::net::TcpStream, String)> {
+    let found = std::fs::read_to_string(socket)?;
+    let (port, secret) = found
+        .split_once(' ')
+        .ok_or_else(|| std::io::Error::other("no secret"))?;
+    let port: u16 = port.parse().map_err(std::io::Error::other)?;
+    let stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+    Ok((stream, secret.to_owned()))
+}
+
+/// Whether a launch sent what lets it in, within a moment.
+fn greets(stream: impl std::io::Read, hello: &str) -> bool {
+    use std::io::Read as _;
+    let mut line = Vec::new();
+    stream
+        .take(hello.len() as u64 + 1)
+        .read_to_end(&mut line)
+        .is_ok()
+        && line.strip_suffix(b"\n") == Some(hello.as_bytes())
 }
 
 /// Shows the main window each time the app is launched again, and removes
@@ -129,15 +160,23 @@ pub fn listen(instance: Instance, cx: &mut App) {
     let Instance {
         lock,
         listener,
+        hello,
         socket,
     } = instance;
     cx.set_global(Running(lock));
-    let (launched, mut launches) = futures::channel::mpsc::unbounded();
+    // one launch waiting is enough: more would only show the window again
+    let (mut launched, mut launches) = futures::channel::mpsc::channel(0);
     let accepting = std::thread::Builder::new()
         .name("instance".into())
         .spawn(move || {
             for stream in listener.incoming() {
-                if stream.is_ok() && launched.unbounded_send(()).is_err() {
+                let Ok(stream) = stream else { continue };
+                stream.set_read_timeout(Some(STARTING)).ok();
+                if greets(&stream, &hello)
+                    && launched
+                        .try_send(())
+                        .is_err_and(|full| full.is_disconnected())
+                {
                     break;
                 }
             }
@@ -160,4 +199,17 @@ pub fn listen(instance: Instance, cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::greets;
+
+    #[test]
+    fn only_the_secret_lets_a_launch_in() {
+        assert!(greets(&b"abc\n"[..], "abc"));
+        assert!(!greets(&b"abd\n"[..], "abc"));
+        assert!(!greets(&b"abc"[..], "abc"));
+        assert!(!greets(&b"abcabc\n"[..], "abc"));
+    }
 }
