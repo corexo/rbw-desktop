@@ -234,15 +234,12 @@ fn under_item(item: Bounds<Pixels>, screen: Bounds<Pixels>, margin: Pixels) -> P
 /// The panel's corner at `at`, moved as little as needed for the panel to
 /// stay `margin` inside the display.
 fn keep_on(at: Point<Pixels>, display: Bounds<Pixels>, margin: Pixels) -> Point<Pixels> {
+    // not clamp: on a display smaller than the panel it panics; the top left stays on it
     point(
-        at.x.clamp(
-            display.left() + margin,
-            display.right() - SIZE.width - margin,
-        ),
-        at.y.clamp(
-            display.top() + margin,
-            display.bottom() - SIZE.height - margin,
-        ),
+        at.x.min(display.right() - SIZE.width - margin)
+            .max(display.left() + margin),
+        at.y.min(display.bottom() - SIZE.height - margin)
+            .max(display.top() + margin),
     )
 }
 
@@ -1683,6 +1680,15 @@ impl Render for QuickPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_smaller_than_the_panel_keeps_its_top_left() {
+        let small = Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(300.)));
+        assert_eq!(
+            keep_on(point(px(100.), px(100.)), small, px(8.)),
+            point(px(8.), px(8.))
+        );
+    }
 
     #[test]
     fn rows_offer_what_their_items_have() {
