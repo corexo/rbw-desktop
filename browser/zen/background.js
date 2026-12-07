@@ -26,8 +26,7 @@ async function activeTab() {
 async function fill(tab, login) {
   const filled = await ask({ type: "fill", account: login.account, id: login.id, url: tab.url });
   if (filled.error) return filled;
-  const origin = new URL(tab.url).origin;
-  await browser.tabs.sendMessage(tab.id, { type: "fill", origin, ...filled }, { frameId: 0 });
+  await browser.tabs.sendMessage(tab.id, { type: "fill", url: tab.url, ...filled }, { frameId: 0 });
   return { ok: true };
 }
 
@@ -54,7 +53,10 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
       const tabId = sender.tab.id;
       const checked = await ask({ type: "check", url: message.url, username: message.username, password: message.password });
       if (checked.status === "new" || checked.status === "changed") {
-        offers.set(tabId, { ...message, id: nextOffer++, status: checked.status, name: checked.name });
+        offers.set(tabId, {
+          ...message, id: nextOffer++, status: checked.status, name: checked.name,
+          account: checked.account, item: checked.id,
+        });
         offer(tabId);
       }
       return checked;
@@ -71,7 +73,11 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
       }
       offers.delete(sender.tab.id);
       if (!message.save) return {};
-      return ask({ type: "save", url: pending.url, username: pending.username, password: pending.password });
+      // a changed password goes into the very login the offer named
+      return ask({
+        type: "save", url: pending.url, username: pending.username, password: pending.password,
+        account: pending.account, id: pending.item,
+      });
     }
   }
 });

@@ -78,19 +78,14 @@ fn answer(backend: &dyn Backend, request: &Value) -> Value {
             &ItemId(text("id").into()),
             text("url"),
         ),
-        "check" => saving(
+        "check" => check(backend, text("url"), text("username"), text("password")),
+        "save" => save(
             backend,
             text("url"),
             text("username"),
             text("password"),
-            false,
-        ),
-        "save" => saving(
-            backend,
-            text("url"),
-            text("username"),
-            text("password"),
-            true,
+            (!text("id").is_empty())
+                .then(|| (AccountId::new(text("account")), ItemId(text("id").into()))),
         ),
         other => Err(Refusal::Request(format!("unknown request {other:?}"))),
     };
@@ -172,54 +167,100 @@ fn fill(
     }))
 }
 
-/// Whether a login sent on the page is new or changed, and with `save`,
-/// keeps it: a changed password goes into the login with its username,
-/// anything else becomes a new login in the first unlocked account.
-fn saving(
+/// The logins a login sent on the page would change: those with its
+/// username whose websites' rules let them be filled into the page.
+fn sent_login(
+    backend: &dyn Backend,
+    accounts: &[AccountId],
+    url: &str,
+    username: &str,
+) -> Result<Vec<(AccountId, rbw_desktop_core::Item)>, Refusal> {
+    let page = host_from_uri(url).ok_or_else(|| Refusal::Request("not a website".into()))?;
+    let mut found = vec![];
+    for account in accounts {
+        for summary in backend.items(account)? {
+            if summary.kind != ItemKind::Login
+                || summary.subtitle.as_deref().unwrap_or_default() != username
+                || !summary.websites.iter().any(|site| same_site(&page, site))
+            {
+                continue;
+            }
+            let item = backend.item(account, &summary.id)?;
+            if let ItemContent::Login(login) = &item.data.content
+                && login.websites.iter().any(|website| fills(url, website))
+            {
+                found.push((account.clone(), item));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a login sent on the page is new or changes one, and which.
+fn check(
     backend: &dyn Backend,
     url: &str,
     username: &str,
     password: &str,
-    save: bool,
+) -> Result<Value, Refusal> {
+    let page = host_from_uri(url).ok_or_else(|| Refusal::Request("not a website".into()))?;
+    if password.is_empty() {
+        return Err(Refusal::Request("no password".into()));
+    }
+    let mut found = sent_login(backend, &unlocked(backend)?, url, username)?;
+    // Which of several logins to change is the user's call, in the app.
+    if found.len() > 1 {
+        return Ok(json!({ "status": "several" }));
+    }
+    let Some((account, item)) = found.pop() else {
+        return Ok(json!({ "status": "new", "name": page }));
+    };
+    let ItemContent::Login(login) = &item.data.content else {
+        return Ok(json!({ "status": "several" }));
+    };
+    if login.password.expose() == password || !item.editable {
+        return Ok(json!({ "status": "same" }));
+    }
+    Ok(json!({
+        "status": "changed",
+        "name": item.data.name,
+        "account": account.profile(),
+        "id": item.id.0,
+    }))
+}
+
+/// Keeps a login sent on the page: in the login [`check`] named, as its
+/// new password, else as a new login in the first unlocked account.
+fn save(
+    backend: &dyn Backend,
+    url: &str,
+    username: &str,
+    password: &str,
+    changing: Option<(AccountId, ItemId)>,
 ) -> Result<Value, Refusal> {
     let page = host_from_uri(url).ok_or_else(|| Refusal::Request("not a website".into()))?;
     if password.is_empty() {
         return Err(Refusal::Request("no password".into()));
     }
     let accounts = unlocked(backend)?;
-    let mut same = vec![];
-    for account in &accounts {
-        for summary in backend.items(account)? {
-            if summary.kind == ItemKind::Login
-                && summary.subtitle.as_deref().unwrap_or_default() == username
-                && summary.websites.iter().any(|site| same_site(&page, site))
-            {
-                same.push((account, summary));
-            }
-        }
-    }
-    // Which of several logins with the username to change is the user's
-    // call, in the app.
-    if same.len() > 1 {
-        return Ok(json!({ "status": "several" }));
-    }
-    if let Some((account, summary)) = same.pop() {
-        let mut data = backend.item(account, &summary.id)?.data;
-        let ItemContent::Login(login) = &mut data.content else {
-            return Ok(json!({ "status": "several" }));
+    let found = sent_login(backend, &accounts, url, username)?;
+    if let Some((account, id)) = changing {
+        // still the one login the page's login changes
+        let [(found_account, item)] = found.as_slice() else {
+            return Err(Refusal::Request("the login changed meanwhile".into()));
         };
-        if login.password.expose() == password || !summary.editable {
-            return Ok(json!({ "status": "same" }));
+        if *found_account != account || item.id != id || !item.editable {
+            return Err(Refusal::Request("the login changed meanwhile".into()));
         }
-        if !save {
-            return Ok(json!({ "status": "changed", "name": summary.name }));
+        let mut data = item.data.clone();
+        if let ItemContent::Login(login) = &mut data.content {
+            login.password = Secret::new(password);
         }
-        login.password = Secret::new(password);
-        backend.edit_item(account, &summary.id, &data)?;
-        return Ok(json!({ "status": "updated", "name": summary.name }));
+        backend.edit_item(&account, &id, &data)?;
+        return Ok(json!({ "status": "updated", "name": data.name }));
     }
-    if !save {
-        return Ok(json!({ "status": "new", "name": page }));
+    if !found.is_empty() {
+        return Err(Refusal::Request("there is a login for it already".into()));
     }
     let mut data = ItemData::new(ItemKind::Login);
     data.name = page.clone();
@@ -236,21 +277,23 @@ fn saving(
 }
 
 /// Whether a page and a login's website are the same site, as Bitwarden
-/// matches by default: by the domain, ignoring subdomains.
+/// matches by default: by the registered domain, ignoring subdomains.
 fn same_site(page: &str, website: &str) -> bool {
     host_from_uri(website).is_some_and(|site| domain(&site) == domain(page))
 }
 
 /// Whether a website's rule lets its login be filled into the page at
 /// `url`. The account's default rule is taken to be the domain.
-fn fills(url: &str, website: &rbw_desktop_core::Website) -> bool {
+fn fills(url: &str, website: &Website) -> bool {
     use rbw_desktop_core::UriMatch;
     let Some(page) = host_from_uri(url) else {
         return false;
     };
     match website.matching {
         None | Some(UriMatch::Domain) => same_site(&page, &website.uri),
-        Some(UriMatch::Host) => host_from_uri(&website.uri).is_some_and(|host| host == page),
+        Some(UriMatch::Host) => {
+            host_and_port(url).is_some_and(|page| host_and_port(&website.uri) == Some(page))
+        }
         Some(UriMatch::StartsWith) => url.starts_with(website.uri.trim()),
         Some(UriMatch::Exact) => url == website.uri.trim(),
         // shortcut: no regular expressions without a regex crate; such
@@ -259,46 +302,23 @@ fn fills(url: &str, website: &rbw_desktop_core::Website) -> bool {
     }
 }
 
-/// Endings under which anyone gets a site of their own, as the public
-/// suffix list's private part has them: each site is a domain of its own.
-const SHARED: &[&str] = &[
-    "github.io",
-    "gitlab.io",
-    "netlify.app",
-    "vercel.app",
-    "pages.dev",
-    "workers.dev",
-    "herokuapp.com",
-    "azurewebsites.net",
-    "cloudfront.net",
-    "blogspot.com",
-    "web.app",
-    "firebaseapp.com",
-    "appspot.com",
-    "onrender.com",
-    "fly.dev",
-    "ngrok.io",
-    "ngrok-free.app",
-];
+/// An address's host and port, the scheme's when it names none.
+fn host_and_port(uri: &str) -> Option<(String, u16)> {
+    let uri = uri.trim();
+    let url = url::Url::parse(uri)
+        .ok()
+        .filter(|url| url.has_host())
+        .or_else(|| url::Url::parse(&format!("https://{uri}")).ok())?;
+    Some((
+        url.host_str()?.to_ascii_lowercase(),
+        url.port_or_known_default()?,
+    ))
+}
 
-/// The domain a host is registered under.
-// shortcut: guesses two-part endings (co.uk, com.au) by their length and
-// knows the shared endings above, instead of the whole public suffix list;
-// add the list if a site is mismatched.
+/// The domain a host is registered under, by the public suffix list with
+/// its private part: each site on github.io is a domain of its own.
 fn domain(host: &str) -> &str {
-    let labels: Vec<_> = host.rsplitn(5, '.').collect();
-    let shared = SHARED
-        .iter()
-        .find(|ending| host.ends_with(&format!(".{ending}")))
-        .map(|ending| ending.split('.').count());
-    let keep = match (shared, labels.as_slice()) {
-        (Some(ending), _) => ending + 1,
-        (None, [top, second, _, ..]) if top.len() == 2 && second.len() <= 3 => 3,
-        _ => 2,
-    }
-    .min(labels.len());
-    let cut: usize = labels.iter().take(keep).map(|label| label.len() + 1).sum();
-    &host[host.len().saturating_sub(cut - 1)..]
+    psl::domain_str(host).unwrap_or(host)
 }
 
 /// Tells Zen and Firefox where this program is, for the extension. Call
@@ -393,6 +413,10 @@ mod tests {
         assert!(!same_site("evil.github.io", "https://me.github.io"));
         assert!(same_site("docs.me.github.io", "https://me.github.io"));
         assert_eq!(domain("github.io"), "github.io");
+        assert!(!same_site(
+            "a.someone.netlify.app",
+            "https://other.netlify.app"
+        ));
     }
 
     #[test]
@@ -424,6 +448,12 @@ mod tests {
             page,
             &site("https://login.example.com/x", Some(UriMatch::Exact))
         ));
+        let port = "https://example.com:9443/";
+        assert!(!fills(
+            port,
+            &site("https://example.com:8443", Some(UriMatch::Host))
+        ));
+        assert!(fills(port, &site("example.com:9443", Some(UriMatch::Host))));
     }
 
     #[test]
@@ -482,22 +512,27 @@ mod tests {
     #[test]
     fn a_new_login_is_saved_and_then_known() {
         let (backend, _) = unlocked_backend();
-        let login = |kind: &str, password: &str| {
-            answer(
-                &backend,
-                &json!({
-                    "type": kind,
-                    "url": "https://news.example.org/login",
-                    "username": "me",
-                    "password": password,
-                }),
-            )
+        let login = |kind: &str, password: &str, changing: &Value| {
+            let mut request = json!({
+                "type": kind,
+                "url": "https://news.example.org/login",
+                "username": "me",
+                "password": password,
+            });
+            if let Some(id) = changing.get("id") {
+                request["id"] = id.clone();
+                request["account"] = changing["account"].clone();
+            }
+            answer(&backend, &request)
         };
-        assert_eq!(login("check", "one")["status"], "new");
-        assert_eq!(login("save", "one")["status"], "created");
-        assert_eq!(login("check", "one")["status"], "same");
-        assert_eq!(login("check", "two")["status"], "changed");
-        assert_eq!(login("save", "two")["status"], "updated");
-        assert_eq!(login("check", "two")["status"], "same");
+        let none = json!({});
+        assert_eq!(login("check", "one", &none)["status"], "new");
+        assert_eq!(login("save", "one", &none)["status"], "created");
+        assert_eq!(login("save", "one", &none)["error"], "request");
+        assert_eq!(login("check", "one", &none)["status"], "same");
+        let changed = login("check", "two", &none);
+        assert_eq!(changed["status"], "changed");
+        assert_eq!(login("save", "two", &changed)["status"], "updated");
+        assert_eq!(login("check", "two", &none)["status"], "same");
     }
 }

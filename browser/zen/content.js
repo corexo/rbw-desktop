@@ -33,8 +33,10 @@
     field.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  function fill({ origin, username, password, code }) {
-    if (origin !== location.origin) return;
+  // Only into the page the app checked the login for, should the tab
+  // have moved on meanwhile.
+  function fill({ url, username, password, code }) {
+    if (url !== location.href) return;
     const passwordField = passwords()[0];
     const codeField = fields("input[autocomplete=one-time-code]")[0];
     // A sign-in that asks for the username first has no password field yet.
@@ -43,10 +45,11 @@
     if (code && codeField && !passwordField) type(codeField, code);
   }
 
-  // What the page sends: the last password field typed into, and its username.
+  // What the page sends: the password typed into the form sent, or, for a
+  // page without forms, into the page, with its username.
   let sent = null;
-  function noticeSending() {
-    const passwordField = passwords().find((field) => field.value);
+  function noticeSending(form) {
+    const passwordField = passwords().find((field) => field.value && (!form || field.form === form));
     if (!passwordField) return;
     const username = usernameFor(passwordField)?.value ?? "";
     const key = `${username}\n${passwordField.value}`;
@@ -54,12 +57,15 @@
     sent = key;
     browser.runtime.sendMessage({ type: "submitted", url: location.href, username, password: passwordField.value });
   }
-  document.addEventListener("submit", noticeSending, true);
+  document.addEventListener("submit", (event) => noticeSending(event.target), true);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && event.target instanceof HTMLInputElement) noticeSending();
+    if (event.key === "Enter" && event.target instanceof HTMLInputElement) noticeSending(event.target.form);
   }, true);
+  // Buttons that send, of a form or of a page that signs in by script.
   document.addEventListener("click", (event) => {
-    if (event.target.closest?.("button, input[type=submit], [role=button]")) noticeSending();
+    const button = event.target.closest?.("button, input[type=submit], [role=button]");
+    if (!button || (button.type === "button" && button.form) || button.type === "reset") return;
+    noticeSending(button.form ?? null);
   }, true);
 
   // A bar at the top of the page, in a shadow root the page's styles can't reach.
