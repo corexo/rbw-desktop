@@ -1,0 +1,96 @@
+// Fills logins into the page, notices logins sent from it, and asks whether
+// to save them in Fastwarden.
+
+(() => {
+  if (window.fastwardenLoaded) return;
+  window.fastwardenLoaded = true;
+
+  const visible = (field) => {
+    const box = field.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && getComputedStyle(field).visibility !== "hidden";
+  };
+  const fields = (selector) => [...document.querySelectorAll(selector)].filter((field) => !field.disabled && !field.readOnly && visible(field));
+  const passwords = () => fields("input[type=password]");
+  const texts = () => fields("input:not([type]), input[type=text], input[type=email], input[type=tel]");
+
+  // The username field: the text field before the password field in its
+  // form, or the page's one meant for a username.
+  function usernameFor(password) {
+    const before = texts().filter((field) =>
+      !password || (field.compareDocumentPosition(password) & Node.DOCUMENT_POSITION_FOLLOWING));
+    const named = before.filter((field) => /user|mail|login|name|account|id/i.test(
+      `${field.autocomplete} ${field.name} ${field.id} ${field.type}`));
+    return (named.length ? named : before).at(-1);
+  }
+
+  // As if typed: the page's own code listens to these events.
+  function type(field, value) {
+    if (!field || value == null) return;
+    field.focus();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function fill({ username, password, code }) {
+    const passwordField = passwords()[0];
+    const codeField = fields("input[autocomplete=one-time-code]")[0];
+    // A sign-in that asks for the username first has no password field yet.
+    if (username) type(usernameFor(passwordField), username);
+    if (passwordField) type(passwordField, password);
+    if (code && codeField && !passwordField) type(codeField, code);
+  }
+
+  // What the page sends: the last password field typed into, and its username.
+  let sent = null;
+  function noticeSending() {
+    const passwordField = passwords().find((field) => field.value);
+    if (!passwordField) return;
+    const username = usernameFor(passwordField)?.value ?? "";
+    const key = `${username}\n${passwordField.value}`;
+    if (sent === key) return;
+    sent = key;
+    browser.runtime.sendMessage({ type: "submitted", url: location.href, username, password: passwordField.value });
+  }
+  document.addEventListener("submit", noticeSending, true);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.target instanceof HTMLInputElement) noticeSending();
+  }, true);
+  document.addEventListener("click", (event) => {
+    if (event.target.closest?.("button, input[type=submit], [role=button]")) noticeSending();
+  }, true);
+
+  // A bar at the top of the page, in a shadow root the page's styles can't reach.
+  let bar = null;
+  function offer({ status, name }) {
+    if (bar || window.top !== window) return;
+    bar = document.createElement("div");
+    const root = bar.attachShadow({ mode: "closed" });
+    root.innerHTML = `
+      <style>
+        div { position: fixed; top: 12px; right: 12px; z-index: 2147483647; display: flex; gap: 8px; align-items: center;
+              padding: 10px 12px; border-radius: 10px; background: #1f2228; color: #f2f2f2; font: 13px system-ui, sans-serif;
+              box-shadow: 0 6px 24px rgb(0 0 0 / .3); }
+        button { border: 0; border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer; }
+        .save { background: #3d7bfd; color: white; }
+        .no { background: #3a3e46; color: #f2f2f2; }
+      </style>
+      <div><span></span><button class="save"></button><button class="no">Not now</button></div>`;
+    root.querySelector("span").textContent = status === "changed" ? `Update the password of ${name} in Fastwarden?` : `Save this login for ${name} in Fastwarden?`;
+    root.querySelector(".save").textContent = status === "changed" ? "Update" : "Save";
+    const answer = (save) => {
+      browser.runtime.sendMessage({ type: "answer", save });
+      bar.remove();
+    };
+    root.querySelector(".save").addEventListener("click", () => answer(true));
+    root.querySelector(".no").addEventListener("click", () => answer(false));
+    document.documentElement.append(bar);
+  }
+
+  browser.runtime.onMessage.addListener((message) => {
+    if (message.type === "fill") fill(message);
+    if (message.type === "offer") offer(message);
+  });
+  if (window.top === window) browser.runtime.sendMessage({ type: "pending" });
+})();

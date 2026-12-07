@@ -1,0 +1,26 @@
+{
+  "manifest_version": 2,
+  "name": "Fastwarden",
+  "version": "0.1.0",
+  "description": "Fills in and saves logins with the Fastwarden app on this computer.",
+  "browser_specific_settings": {
+    "gecko": { "id": "fastwarden@corexo.github.io", "strict_min_version": "115.0" }
+  },
+  "icons": { "48": "icon.png", "128": "icon.png" },
+  "permissions": ["nativeMessaging", "activeTab", "tabs", "<all_urls>"],
+  "background": { "scripts": ["background.js"] },
+  "content_scripts": [
+    { "matches": ["http://*/*", "https://*/*"], "js": ["content.js"], "all_frames": true, "run_at": "document_idle" }
+  ],
+  "browser_action": {
+    "default_title": "Fastwarden",
+    "default_popup": "popup.html",
+    "default_icon": "icon.png"
+  },
+  "commands": {
+    "fill": {
+      "suggested_key": { "default": "Ctrl+Shift+L", "mac": "Command+Shift+L" },
+      "description": "Fill in the login for this page"
+    }
+  }
+}

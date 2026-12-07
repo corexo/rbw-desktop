@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* A browser extension for Zen and Firefox (`browser/zen`) fills in logins
+  from the app, by its button or Ctrl+Shift+L, and offers to save logins
+  sent from a page. The app registers itself for it at each start; what
+  rbw-agent has unlocked is unlocked in the browser.
 * Windows x64 preview: the app runs on real vaults with a native rbw-ng,
   shipped as one folder with `rbw.exe` and `rbw-agent.exe`, with its icon, the
   tray item and its panel, a start at sign-in, and one copy at a time. The command line tool

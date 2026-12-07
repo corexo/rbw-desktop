@@ -6,6 +6,7 @@ mod alerts;
 #[cfg(windows)]
 mod autostart;
 mod backend;
+mod browser;
 mod clipboard;
 mod command_line;
 mod copied;
@@ -58,6 +59,10 @@ actions!(
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    if browser::started_by_browser() {
+        browser::serve();
+        return;
+    }
 
     let instance = if demo::words().is_some() {
         None
@@ -68,6 +73,9 @@ fn main() {
             instance::Claim::Alone => None,
         }
     };
+    if instance.is_some() {
+        std::thread::spawn(browser::register);
+    }
     // The app quits by itself, below.
     let app = gpui::application()
         .with_assets(rbw_desktop_ui::Assets)

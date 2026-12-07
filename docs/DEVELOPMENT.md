@@ -661,6 +661,25 @@ Escape in the vault empties the search, then leaves its field.
   field).
 - `Window::set_native_titlebar_visibility` exists only on macOS.
 
+## Browser extension
+
+`browser/zen` is a WebExtension for Zen and Firefox. It talks to the app
+through native messaging: the browser starts the app's own program with the
+extension's id among its arguments (`browser::started_by_browser`), and the
+app then answers on its standard input and output instead of opening a
+window (`crates/app/src/browser.rs`). It answers with what rbw-agent has
+unlocked, so the browser needs no password of its own.
+
+The app writes the host manifest `fastwarden.json` at each start: on Windows
+beside the app, with `HKCU\Software\Mozilla\NativeMessagingHosts\fastwarden`
+pointing at it; on macOS and Linux into the Mozilla and Zen folders. Only
+the extension `fastwarden@corexo.github.io` may start it.
+
+To load it: `about:debugging#/runtime/this-firefox` → *Load Temporary
+Add-on* → `browser/zen/manifest.json` (the Windows package has it in
+`browser-extension`). A temporary add-on is gone after a restart; to keep
+it, sign it on addons.mozilla.org as unlisted.
+
 ## Windows
 
 The Windows build is a preview. The `Windows x64` workflow builds the app for

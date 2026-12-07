@@ -64,6 +64,7 @@ jobs:
           mkdir -p target/packages/Fastwarden
           cp target/x86_64-pc-windows-msvc/release/rbw-desktop.exe target/packages/Fastwarden/Fastwarden.exe
           cp ../rbw-ng/target/x86_64-pc-windows-msvc/release/{rbw,rbw-agent}.exe target/packages/Fastwarden/
+          cp -r browser/zen target/packages/Fastwarden/browser-extension
           RBW_PROFILE=ci-smoke target/packages/Fastwarden/rbw.exe --version
       - uses: actions/upload-artifact@v7
         with:
