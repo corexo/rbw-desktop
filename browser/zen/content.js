@@ -33,7 +33,8 @@
     field.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  function fill({ username, password, code }) {
+  function fill({ origin, username, password, code }) {
+    if (origin !== location.origin) return;
     const passwordField = passwords()[0];
     const codeField = fields("input[autocomplete=one-time-code]")[0];
     // A sign-in that asks for the username first has no password field yet.
@@ -63,8 +64,11 @@
 
   // A bar at the top of the page, in a shadow root the page's styles can't reach.
   let bar = null;
-  function offer({ status, name }) {
-    if (bar || window.top !== window) return;
+  let shown = 0;
+  function offer({ id, status, name }) {
+    if (window.top !== window || id === shown) return;
+    bar?.remove();
+    shown = id;
     bar = document.createElement("div");
     const root = bar.attachShadow({ mode: "closed" });
     root.innerHTML = `
@@ -79,9 +83,22 @@
       <div><span></span><button class="save"></button><button class="no">Not now</button></div>`;
     root.querySelector("span").textContent = status === "changed" ? `Update the password of ${name} in Fastwarden?` : `Save this login for ${name} in Fastwarden?`;
     root.querySelector(".save").textContent = status === "changed" ? "Update" : "Save";
-    const answer = (save) => {
-      browser.runtime.sendMessage({ type: "answer", save });
+    const answer = async (save) => {
+      const saved = await browser.runtime.sendMessage({ type: "answer", id, save });
+      if (saved?.error) {
+        root.querySelector("span").textContent = saved.error === "locked"
+          ? "Fastwarden is locked: unlock it, then send the login again."
+          : `Fastwarden couldn't save it: ${saved.message ?? saved.error}`;
+        root.querySelector(".save").remove();
+        // a new button: the old one would answer the offer again
+        const close = root.querySelector(".no").cloneNode();
+        close.textContent = "Close";
+        close.addEventListener("click", () => { bar.remove(); bar = null; });
+        root.querySelector(".no").replaceWith(close);
+        return;
+      }
       bar.remove();
+      bar = null;
     };
     root.querySelector(".save").addEventListener("click", () => answer(true));
     root.querySelector(".no").addEventListener("click", () => answer(false));

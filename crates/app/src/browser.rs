@@ -76,6 +76,7 @@ fn answer(backend: &dyn Backend, request: &Value) -> Value {
             backend,
             &AccountId::new(text("account")),
             &ItemId(text("id").into()),
+            text("url"),
         ),
         "check" => saving(
             backend,
@@ -148,12 +149,21 @@ fn logins(backend: &dyn Backend, url: &str) -> Result<Value, Refusal> {
     Ok(json!({ "logins": found }))
 }
 
-/// A login's username, password and current verification code.
-fn fill(backend: &dyn Backend, account: &AccountId, item: &ItemId) -> Result<Value, Refusal> {
+/// A login's username, password and current verification code, for a
+/// page its websites' rules let it be filled into.
+fn fill(
+    backend: &dyn Backend,
+    account: &AccountId,
+    item: &ItemId,
+    url: &str,
+) -> Result<Value, Refusal> {
     let (item, code) = backend.item_with_code(account, item)?;
     let ItemContent::Login(login) = item.data.content else {
         return Err(Refusal::Request("not a login".into()));
     };
+    if !login.websites.iter().any(|website| fills(url, website)) {
+        return Err(Refusal::Request("the login isn't for this page".into()));
+    }
     backend.item_used(account, &item.id).ok();
     Ok(json!({
         "username": login.username,
@@ -177,30 +187,36 @@ fn saving(
         return Err(Refusal::Request("no password".into()));
     }
     let accounts = unlocked(backend)?;
+    let mut same = vec![];
     for account in &accounts {
         for summary in backend.items(account)? {
-            let same = summary.kind == ItemKind::Login
-                && summary.editable
+            if summary.kind == ItemKind::Login
                 && summary.subtitle.as_deref().unwrap_or_default() == username
-                && summary.websites.iter().any(|site| same_site(&page, site));
-            if !same {
-                continue;
+                && summary.websites.iter().any(|site| same_site(&page, site))
+            {
+                same.push((account, summary));
             }
-            let item = backend.item(account, &summary.id)?;
-            let mut data = item.data;
-            let ItemContent::Login(login) = &mut data.content else {
-                continue;
-            };
-            if login.password.expose() == password {
-                return Ok(json!({ "status": "same" }));
-            }
-            if !save {
-                return Ok(json!({ "status": "changed", "name": summary.name }));
-            }
-            login.password = Secret::new(password);
-            backend.edit_item(account, &summary.id, &data)?;
-            return Ok(json!({ "status": "updated", "name": summary.name }));
         }
+    }
+    // Which of several logins with the username to change is the user's
+    // call, in the app.
+    if same.len() > 1 {
+        return Ok(json!({ "status": "several" }));
+    }
+    if let Some((account, summary)) = same.pop() {
+        let mut data = backend.item(account, &summary.id)?.data;
+        let ItemContent::Login(login) = &mut data.content else {
+            return Ok(json!({ "status": "several" }));
+        };
+        if login.password.expose() == password || !summary.editable {
+            return Ok(json!({ "status": "same" }));
+        }
+        if !save {
+            return Ok(json!({ "status": "changed", "name": summary.name }));
+        }
+        login.password = Secret::new(password);
+        backend.edit_item(account, &summary.id, &data)?;
+        return Ok(json!({ "status": "updated", "name": summary.name }));
     }
     if !save {
         return Ok(json!({ "status": "new", "name": page }));
@@ -225,15 +241,62 @@ fn same_site(page: &str, website: &str) -> bool {
     host_from_uri(website).is_some_and(|site| domain(&site) == domain(page))
 }
 
-/// The domain a host is registered under.
-// shortcut: guesses two-part endings (co.uk, com.au) by their length
-// instead of the public suffix list; add the list if a site is mismatched.
-fn domain(host: &str) -> &str {
-    let labels: Vec<_> = host.rsplitn(4, '.').collect();
-    let keep = match labels.as_slice() {
-        [top, second, _, ..] if top.len() == 2 && second.len() <= 3 => 3,
-        _ => 2,
+/// Whether a website's rule lets its login be filled into the page at
+/// `url`. The account's default rule is taken to be the domain.
+fn fills(url: &str, website: &rbw_desktop_core::Website) -> bool {
+    use rbw_desktop_core::UriMatch;
+    let Some(page) = host_from_uri(url) else {
+        return false;
     };
+    match website.matching {
+        None | Some(UriMatch::Domain) => same_site(&page, &website.uri),
+        Some(UriMatch::Host) => host_from_uri(&website.uri).is_some_and(|host| host == page),
+        Some(UriMatch::StartsWith) => url.starts_with(website.uri.trim()),
+        Some(UriMatch::Exact) => url == website.uri.trim(),
+        // shortcut: no regular expressions without a regex crate; such
+        // logins aren't filled, add the crate if one is missed.
+        Some(UriMatch::RegularExpression | UriMatch::Never) => false,
+    }
+}
+
+/// Endings under which anyone gets a site of their own, as the public
+/// suffix list's private part has them: each site is a domain of its own.
+const SHARED: &[&str] = &[
+    "github.io",
+    "gitlab.io",
+    "netlify.app",
+    "vercel.app",
+    "pages.dev",
+    "workers.dev",
+    "herokuapp.com",
+    "azurewebsites.net",
+    "cloudfront.net",
+    "blogspot.com",
+    "web.app",
+    "firebaseapp.com",
+    "appspot.com",
+    "onrender.com",
+    "fly.dev",
+    "ngrok.io",
+    "ngrok-free.app",
+];
+
+/// The domain a host is registered under.
+// shortcut: guesses two-part endings (co.uk, com.au) by their length and
+// knows the shared endings above, instead of the whole public suffix list;
+// add the list if a site is mismatched.
+fn domain(host: &str) -> &str {
+    let labels: Vec<_> = host.rsplitn(5, '.').collect();
+    let shared = SHARED
+        .iter()
+        .find(|ending| host.ends_with(&format!(".{ending}")))
+        .map(|ending| ending.split('.').count());
+    let keep = match (shared, labels.as_slice()) {
+        (Some(ending), _) => ending + 1,
+        (None, [top, second, _, ..]) if top.len() == 2 && second.len() <= 3 => 3,
+        _ => 2,
+    }
+    .min(labels.len());
     let cut: usize = labels.iter().take(keep).map(|label| label.len() + 1).sum();
     &host[host.len().saturating_sub(cut - 1)..]
 }
@@ -254,20 +317,23 @@ pub fn register() {
     let manifest = serde_json::to_string_pretty(&manifest).unwrap_or_default();
     for folder in manifest_folders(&exe) {
         let file = folder.join(format!("{HOST}.json"));
-        if std::fs::read_to_string(&file).is_ok_and(|found| found == manifest) {
-            continue;
-        }
-        let written =
-            std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, &manifest));
-        if let Err(error) = written {
-            log::warn!(
-                "telling the browser about the app, {}: {error}",
-                file.display()
-            );
-            continue;
-        }
+        let written = std::fs::read_to_string(&file).is_ok_and(|found| found == manifest)
+            || std::fs::create_dir_all(&folder)
+                .and_then(|()| std::fs::write(&file, &manifest))
+                .inspect_err(|error| {
+                    log::warn!(
+                        "telling the browser about the app, {}: {error}",
+                        file.display()
+                    );
+                })
+                .is_ok();
+        // the key too each time: it may have gone, or failed before
         #[cfg(windows)]
-        registry(&file);
+        if written {
+            registry(&file);
+        }
+        #[cfg(not(windows))]
+        let _ = written;
     }
 }
 
@@ -324,6 +390,40 @@ mod tests {
         assert!(same_site("login.github.com", "https://github.com/login"));
         assert!(!same_site("github.io", "https://github.com"));
         assert!(!same_site("evilgithub.com", "https://github.com"));
+        assert!(!same_site("evil.github.io", "https://me.github.io"));
+        assert!(same_site("docs.me.github.io", "https://me.github.io"));
+        assert_eq!(domain("github.io"), "github.io");
+    }
+
+    #[test]
+    fn website_rules_decide_where_a_login_is_filled() {
+        use rbw_desktop_core::UriMatch;
+        let site = |uri: &str, matching| Website {
+            uri: uri.into(),
+            matching,
+        };
+        let page = "https://login.example.com/in";
+        assert!(fills(page, &site("https://example.com", None)));
+        assert!(!fills(
+            page,
+            &site("https://example.com", Some(UriMatch::Never))
+        ));
+        assert!(!fills(
+            page,
+            &site("https://example.com", Some(UriMatch::Host))
+        ));
+        assert!(fills(
+            page,
+            &site("https://login.example.com", Some(UriMatch::Host))
+        ));
+        assert!(fills(
+            page,
+            &site("https://login.example.com/", Some(UriMatch::StartsWith))
+        ));
+        assert!(!fills(
+            page,
+            &site("https://login.example.com/x", Some(UriMatch::Exact))
+        ));
     }
 
     #[test]
@@ -366,9 +466,16 @@ mod tests {
         assert_eq!(login["username"], "alexmartin");
         let filled = answer(
             &backend,
-            &json!({ "type": "fill", "account": login["account"], "id": login["id"] }),
+            &json!({ "type": "fill", "account": login["account"], "id": login["id"],
+                     "url": "https://github.com/session" }),
         );
         assert_eq!(filled["username"], "alexmartin");
+        let elsewhere = answer(
+            &backend,
+            &json!({ "type": "fill", "account": login["account"], "id": login["id"],
+                     "url": "https://evil.example" }),
+        );
+        assert_eq!(elsewhere["error"], "request");
         assert!(!filled["password"].as_str().unwrap().is_empty());
     }
 

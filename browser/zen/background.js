@@ -20,18 +20,25 @@ async function activeTab() {
   return tab;
 }
 
-// Fills the login into the tab's frames: each fills what it has fields for.
+// Fills the login into the tab's page itself, not its frames, which may
+// be other sites. The app checks the login is for the page's address; the
+// page checks it is still there, should the tab have moved on meanwhile.
 async function fill(tab, login) {
-  const filled = await ask({ type: "fill", account: login.account, id: login.id });
+  const filled = await ask({ type: "fill", account: login.account, id: login.id, url: tab.url });
   if (filled.error) return filled;
-  await browser.tabs.sendMessage(tab.id, { type: "fill", ...filled });
+  const origin = new URL(tab.url).origin;
+  await browser.tabs.sendMessage(tab.id, { type: "fill", origin, ...filled }, { frameId: 0 });
   return { ok: true };
 }
+
+let nextOffer = 1;
 
 async function offer(tabId) {
   const pending = offers.get(tabId);
   if (pending) {
-    browser.tabs.sendMessage(tabId, { type: "offer", status: pending.status, name: pending.name }).catch(() => {});
+    browser.tabs
+      .sendMessage(tabId, { type: "offer", id: pending.id, status: pending.status, name: pending.name }, { frameId: 0 })
+      .catch(() => {});
   }
 }
 
@@ -47,7 +54,7 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
       const tabId = sender.tab.id;
       const checked = await ask({ type: "check", url: message.url, username: message.username, password: message.password });
       if (checked.status === "new" || checked.status === "changed") {
-        offers.set(tabId, { ...message, status: checked.status, name: checked.name });
+        offers.set(tabId, { ...message, id: nextOffer++, status: checked.status, name: checked.name });
         offer(tabId);
       }
       return checked;
@@ -56,10 +63,14 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
     case "pending":
       offer(sender.tab.id);
       return {};
+    // Only the offer shown, answered from its own site, saves.
     case "answer": {
       const pending = offers.get(sender.tab.id);
+      if (!pending || pending.id !== message.id || new URL(pending.url).origin !== new URL(sender.url).origin) {
+        return { error: "request", message: "That offer is gone." };
+      }
       offers.delete(sender.tab.id);
-      if (!pending || !message.save) return {};
+      if (!message.save) return {};
       return ask({ type: "save", url: pending.url, username: pending.username, password: pending.password });
     }
   }
