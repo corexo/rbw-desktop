@@ -1,3 +1,6 @@
+// No console window beside the app on Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod accounts;
 mod alerts;
 #[cfg(windows)]
