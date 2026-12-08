@@ -8,6 +8,8 @@ use rbw_desktop_core::{AccountId, ItemId};
 use crate::backend;
 
 pub fn used(account: &AccountId, item: &ItemId, cx: &mut App) {
+    // what the panel lists first when it opens, before the backend answers
+    crate::vault_cache::used(account, item, cx);
     let (account, item) = (account.clone(), item.clone());
     backend::forget(cx, move |backend| backend.item_used(&account, &item));
 }
