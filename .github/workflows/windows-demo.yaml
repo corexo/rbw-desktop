@@ -61,10 +61,11 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          mkdir -p target/packages/Fastwarden
+          mkdir -p target/packages/Fastwarden/browser-extension
           cp target/x86_64-pc-windows-msvc/release/rbw-desktop.exe target/packages/Fastwarden/Fastwarden.exe
           cp ../rbw-ng/target/x86_64-pc-windows-msvc/release/{rbw,rbw-agent}.exe target/packages/Fastwarden/
-          cp -r browser/zen target/packages/Fastwarden/browser-extension
+          cp -r browser/zen/. target/packages/Fastwarden/browser-extension/
+          test -f target/packages/Fastwarden/browser-extension/manifest.json
           cp LICENSE target/packages/Fastwarden/LICENSE.txt
           cp ../rbw-ng/LICENSE target/packages/Fastwarden/rbw-ng-LICENSE.txt
       - name: Build the native agent smoke probe
