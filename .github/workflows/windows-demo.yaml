@@ -65,7 +65,11 @@ jobs:
           cp target/x86_64-pc-windows-msvc/release/rbw-desktop.exe target/packages/Fastwarden/Fastwarden.exe
           cp ../rbw-ng/target/x86_64-pc-windows-msvc/release/{rbw,rbw-agent}.exe target/packages/Fastwarden/
           cp -r browser/zen target/packages/Fastwarden/browser-extension
-          RBW_PROFILE=ci-smoke target/packages/Fastwarden/rbw.exe --version
+      - name: Build the native agent smoke probe
+        run: cargo build --locked --target x86_64-pc-windows-msvc -p rbw-desktop-core --example windows_agent_probe
+      - name: Smoke-test packaged agent over the scoped named pipe
+        timeout-minutes: 3
+        run: python packaging/windows/smoke-agent.py target/packages/Fastwarden target/x86_64-pc-windows-msvc/debug/examples/windows_agent_probe.exe
       - uses: actions/upload-artifact@v7
         with:
           name: Fastwarden-Windows-x64
