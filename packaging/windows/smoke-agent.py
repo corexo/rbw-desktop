@@ -1,6 +1,7 @@
 """Exercise the packaged Windows agent offline, using a fresh synthetic rbw profile."""
 
 import ctypes as c
+from contextlib import contextmanager
 from ctypes import wintypes as w
 import os
 from pathlib import Path
@@ -39,8 +40,6 @@ def check_pipe_acl(folder, sid):
                     w.DWORD, ptr, w.DWORD, w.DWORD, w.HANDLE)
     get_security = winapi("advapi32", "GetSecurityInfo", w.DWORD, w.HANDLE,
                           w.DWORD, w.DWORD, ptr, ptr, ptr, ptr, c.POINTER(ptr))
-    to_sddl = winapi("advapi32", "ConvertSecurityDescriptorToStringSecurityDescriptorW",
-                     w.BOOL, ptr, w.DWORD, w.DWORD, c.POINTER(ptr), ptr)
     free = winapi("kernel32", "LocalFree", ptr, ptr)
     close = winapi("kernel32", "CloseHandle", w.BOOL, w.HANDLE)
     # READ_CONTROL only; no protocol data is sent on this connection.
@@ -48,27 +47,74 @@ def check_pipe_acl(folder, sid):
                   0x110000, None)  # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
     if pipe == ptr(-1).value:
         raise c.WinError(c.get_last_error())
-    descriptor, text = ptr(), ptr()
+    descriptor, dacl = ptr(), ptr()
     try:
-        error = get_security(pipe, 6, 4, None, None, None, None, c.byref(descriptor))
+        error = get_security(pipe, 6, 4, None, None, c.byref(dacl), None, c.byref(descriptor))
         if error:
             raise c.WinError(error)
-        if not to_sddl(descriptor, 1, 4, c.byref(text), None):
-            raise c.WinError(c.get_last_error())
-        acl = c.wstring_at(text)
-        require(acl.startswith("D:P") and re.fullmatch(
-            rf"D:P\(A;;[^;]+;;;{re.escape(sid)}\)", acl),
-            "running pipe must have a protected DACL with only one allow ACE for this account")
+        require_account_dacl(descriptor, dacl, sid)
         print("Named pipe: protected DACL grants access only to the current account", flush=True)
     finally:
-        if text:
-            free(text)
         if descriptor:
             free(descriptor)
         close(pipe)
 
 
-def smoke(package, probe):
+def require_account_dacl(descriptor, dacl, sid):
+    # SDDL text is not canonical: Windows can print an account as a short alias.
+    # Inspect the live descriptor and compare the actual binary SIDs instead.
+    ptr = c.c_void_p
+    get_control = winapi("advapi32", "GetSecurityDescriptorControl", w.BOOL, ptr,
+                         c.POINTER(w.WORD), c.POINTER(w.DWORD))
+    get_acl_info = winapi("advapi32", "GetAclInformation", w.BOOL, ptr, ptr, w.DWORD, w.DWORD)
+    get_ace = winapi("advapi32", "GetAce", w.BOOL, ptr, w.DWORD, c.POINTER(ptr))
+    parse_sid = winapi("advapi32", "ConvertStringSidToSidW", w.BOOL, w.LPCWSTR, c.POINTER(ptr))
+    equal_sid = winapi("advapi32", "EqualSid", w.BOOL, ptr, ptr)
+    free = winapi("kernel32", "LocalFree", ptr, ptr)
+    control, revision = w.WORD(), w.DWORD()
+    if not get_control(descriptor, c.byref(control), c.byref(revision)):
+        raise c.WinError(c.get_last_error())
+    require(dacl and (control.value & 0x1004) == 0x1004, 'pipe DACL must be present and protected')
+    size_info = (w.DWORD * 3)()  # ACL_SIZE_INFORMATION: count, bytes in use, bytes free.
+    if not get_acl_info(dacl, c.byref(size_info), c.sizeof(size_info), 2):
+        raise c.WinError(c.get_last_error())
+    require(size_info[0] == 1, f'pipe DACL must contain one ACE, got {size_info[0]}')
+    ace = ptr()
+    if not get_ace(dacl, 0, c.byref(ace)) or ace.value is None:
+        raise c.WinError(c.get_last_error())
+    # ACCESS_ALLOWED_ACE: BYTE type, BYTE flags, WORD size, DWORD mask, SID.
+    kind, flags, length, _ = struct.unpack('<BBHI', c.string_at(ace, 8))
+    require(kind == 0 and flags == 0 and length >= 16, 'pipe ACE must be an explicit allow entry')
+    expected_sid = ptr()
+    if not parse_sid(sid, c.byref(expected_sid)):
+        raise c.WinError(c.get_last_error())
+    try:
+        require(equal_sid(ace.value + 8, expected_sid), 'pipe ACE is not for the current account')
+    finally:
+        free(expected_sid)
+
+
+@contextmanager
+def smoke_folder(package, probe, in_place):
+    if in_place:
+        # A disposable installed copy: exercise the exact installed agent path.
+        staged_probe = package / probe.name
+        require(not staged_probe.exists(), 'probe path already exists in installed package')
+        shutil.copyfile(probe, staged_probe)
+        try:
+            yield package
+        finally:
+            staged_probe.unlink()
+        return
+    with tempfile.TemporaryDirectory(prefix='Fastwarden Native Smoke ', dir=package.parent) as directory:
+        scratch = Path(directory)
+        for name in ('rbw.exe', 'rbw-agent.exe'):
+            shutil.copyfile(package / name, scratch / name)
+        shutil.copyfile(probe, scratch / probe.name)
+        yield scratch
+
+
+def smoke(package, probe, in_place):
     require(os.name == "nt", "the agent smoke requires native Windows")
     names = ("Fastwarden.exe", "rbw.exe", "rbw-agent.exe")
     for name in names:
@@ -99,14 +145,7 @@ def smoke(package, probe):
         raise RuntimeError("could not determine the current account SID")
     sid = match.group().decode("ascii")
 
-    # Keep the actual artifact untouched. Always exercise paths with spaces.
-    with tempfile.TemporaryDirectory(prefix="Fastwarden Native Smoke ",
-                                     dir=package.parent) as directory:
-        scratch = Path(directory)
-        for name in names[1:]:
-            shutil.copyfile(package / name, scratch / name)
-        shutil.copyfile(probe, scratch / probe.name)
-
+    with smoke_folder(package, probe, in_place) as scratch:
         def run(exe, *args, child_env=cli_env, timeout=20):
             return subprocess.run([scratch / exe, *args], cwd=scratch, env=child_env,
                                   stdin=subprocess.DEVNULL, check=True, timeout=timeout)
@@ -151,4 +190,4 @@ def smoke(package, probe):
 
 
 if __name__ == "__main__":
-    smoke(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    smoke(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), '--in-place' in sys.argv[3:])

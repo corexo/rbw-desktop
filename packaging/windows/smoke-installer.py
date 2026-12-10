@@ -141,7 +141,7 @@ def main():
             if case == 'opt-in':
                 if args.agent_probe:
                     subprocess.run([sys.executable, Path(__file__).with_name('smoke-agent.py'),
-                                    program, args.agent_probe], check=True, timeout=90)
+                                    program, args.agent_probe, '--in-place'], check=True, timeout=90)
                 check_launch(exe, args.demo)
                 set_run('Fastwarden', command)
                 # Exercise a repair/upgrade in place with a pre-existing opt-in.
