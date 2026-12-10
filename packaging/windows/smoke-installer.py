@@ -14,6 +14,7 @@ import winreg
 HKCU = winreg.HKEY_CURRENT_USER
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 ARP = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Fastwarden"
+BROWSER = r"Software\Mozilla\NativeMessagingHosts\fastwarden"
 PAYLOAD = ("Fastwarden.exe", "rbw.exe", "rbw-agent.exe", "browser-extension/manifest.json", "LICENSE.txt", "rbw-ng-LICENSE.txt")
 
 
@@ -90,6 +91,10 @@ def check_launch(exe, demo):
 
         try:
             eventually(ready, 30, "Installed app did not open a visible window")
+            if not demo:
+                manifest = exe.parent / 'fastwarden.json'
+                eventually(lambda: manifest.is_file() and get_value(BROWSER, '') == (str(manifest), winreg.REG_SZ),
+                           15, 'App did not register its browser manifest')
             print("PASS installed app opened a visible window", flush=True)
         finally:
             if app.poll() is None:
@@ -107,7 +112,8 @@ def main():
     require(installer.is_file(), f"Installer not built: {installer}")
     require(args.demo or os.environ.get('GITHUB_ACTIONS') == 'true', 'Use --demo outside disposable CI')
     shortcut = Path(os.environ['APPDATA']) / 'Microsoft/Windows/Start Menu/Programs/Fastwarden.lnk'
-    require(not key_exists(ARP) and get_value(RUN, 'Fastwarden') is None and not shortcut.exists(),
+    require(not key_exists(ARP) and get_value(RUN, 'Fastwarden') is None and not shortcut.exists()
+            and (args.demo or not key_exists(BROWSER)),
             'Refusing to touch an existing Fastwarden installation or startup entry')
     run_key_existed = key_exists(RUN)
     token = uuid.uuid4().hex[:12]
@@ -121,6 +127,7 @@ def main():
     synthetic = b'{"synthetic":true}'
     fixture.write_bytes(synthetic)
     exe = program / 'Fastwarden.exe'
+    manifest = program / 'fastwarden.json'
     uninstaller = program / 'Uninstall.exe'
     user_file = program / 'browser-extension' / 'local-vault-cache.json'
     sentinel = f'FastwardenSmoke-{token}'
@@ -143,6 +150,10 @@ def main():
                     subprocess.run([sys.executable, Path(__file__).with_name('smoke-agent.py'),
                                     program, args.agent_probe, '--in-place'], check=True, timeout=90)
                 check_launch(exe, args.demo)
+                if args.demo:
+                    # The demo does not register with the browser. Seed only
+                    # the owned file; leave the developer's registry alone.
+                    manifest.write_bytes(b'{"name":"fastwarden","test":true}')
                 set_run('Fastwarden', command)
                 # Exercise a repair/upgrade in place with a pre-existing opt-in.
                 subprocess.run(install_cmd, executable=installer, check=True, timeout=90)
@@ -160,7 +171,9 @@ def main():
                 user_file.unlink()
                 user_file.parent.rmdir()
                 program.rmdir()
-            require(not program.exists(), 'Uninstall left program files')
+            require(not program.exists(), f'Uninstall left program files: {[p.name for p in program.iterdir()] if program.exists() else []}')
+            if not args.demo:
+                require(not key_exists(BROWSER), 'Uninstall left the installed browser host registration')
             require(not shortcut.exists(), 'Uninstall left a Start Menu shortcut')
             value = get_value(RUN, 'Fastwarden')
             if case == 'foreign':
@@ -184,6 +197,9 @@ def main():
                 delete_run('Fastwarden')
             if get_value(RUN, sentinel) == ('unchanged', winreg.REG_SZ):
                 delete_run(sentinel)
+            if not args.demo and get_value(BROWSER, '') == (str(manifest), winreg.REG_SZ):
+                with winreg.OpenKey(HKCU, BROWSER, access=winreg.KEY_SET_VALUE) as key:
+                    winreg.DeleteValue(key, '')
             if not run_key_existed and key_exists(RUN):
                 with winreg.OpenKey(HKCU, RUN) as key:
                     empty = winreg.QueryInfoKey(key)[:2] == (0, 0)

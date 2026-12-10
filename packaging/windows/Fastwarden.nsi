@@ -6,6 +6,7 @@ Unicode true
 
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\Fastwarden"
 !define RUN "Software\Microsoft\Windows\CurrentVersion\Run"
+!define BROWSER "Software\Mozilla\NativeMessagingHosts\fastwarden"
 !define SHORTCUT "$SMPROGRAMS\Fastwarden.lnk"
 
 Name "Fastwarden ${AppVersion}"
@@ -116,8 +117,18 @@ Section "Uninstall"
   IfErrors failed
 
   delete_files:
+    ; A normal app launch also generates a browser manifest beside the app.
+    ; Remove only the pointer to this copy; leave other registrations alone.
+    ReadRegStr $0 HKCU "${BROWSER}" ""
+    ${If} $0 == "$INSTDIR\fastwarden.json"
+      ClearErrors
+      DeleteRegValue HKCU "${BROWSER}" ""
+      IfErrors failed
+      DeleteRegKey /ifempty HKCU "${BROWSER}"
+    ${EndIf}
     ClearErrors
     !insertmacro payload delete_file
+    !insertmacro delete_file "" "fastwarden.json"
     RMDir "$INSTDIR\browser-extension"
     ClearErrors
     Delete "${SHORTCUT}"
