@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* A PIN unlocks every account it was set for, in place of their master
+  passwords, also after a restart: set it under Settings, Accounts, with at
+  least six characters. An account unlocked with its password joins it, and
+  five wrong PINs remove it. Its key is sealed with Windows' DPAPI on
+  Windows, and with a file only the user can read on macOS and Linux. Needs
+  rbw-ng with `rbw lock --keep-session`.
 * With several accounts, all of them show in the sidebar, on the lock screen
   and in the menu bar panel, locked ones with a lock, and switch with a click
   or Ctrl+1 to Ctrl+9.

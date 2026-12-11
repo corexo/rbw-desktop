@@ -62,6 +62,14 @@ find a password, copy it and save a new one without reading anything.
   right after Lock was chosen in the window, and not again after a cancel,
   until the window comes back to the front. Its button stays, filled, and
   Return with the password field empty asks for it too.
+* A PIN, set under Settings, Accounts, unlocks every account it was set
+  for at once, from the lock screen, also after a restart; "Use Master
+  Password" there switches back. It keeps each account's rbw session key,
+  sealed with a key that Argon2id of the PIN and a secret of this
+  computer's account open (DPAPI on Windows, a private file elsewhere).
+  An account unlocked with its password while the app runs joins it, one
+  signed out of or whose password changed drops out, and five wrong PINs in
+  a row remove it. Accounts it unlocks lock with `rbw lock --keep-session`.
 * Lock from the sidebar, the menu bar item, the app menu, and automatically
   after the timeout the account is configured with.
 
