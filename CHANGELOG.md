@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* With several accounts, all of them show in the sidebar, on the lock screen
+  and in the menu bar panel, locked ones with a lock, and switch with a click
+  or Ctrl+1 to Ctrl+9.
 * A browser extension for Zen and Firefox (`browser/zen`) fills in logins
   from the app, by its button or Ctrl+Shift+L, and offers to save logins
   sent from a page. The app registers itself for it at each start; what

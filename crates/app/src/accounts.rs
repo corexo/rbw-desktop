@@ -7,17 +7,37 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Global, ParentElement as _,
-    Task, Window,
+    Action, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Global, IntoElement,
+    KeyBinding, ParentElement as _, Task, Window,
 };
 use rbw_desktop_core::{Account, AccountId, Error, ItemId, LockState, Server};
 use rbw_desktop_ui::{
-    Confirmation, IconName, Opening, Popover, avatar, menu_item, menu_separator, popover,
+    Confirmation, IconName, Opening, Popover, WithTooltip as _, account_button, avatar, menu_item,
+    menu_separator, popover,
 };
 
 use crate::alerts;
 use crate::backend::{self, Load};
 use crate::clipboard;
+use crate::secondary;
+
+/// Switches to an account by its place in the list, counted from 0.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = accounts, no_json)]
+pub struct ShowAccount(pub usize);
+
+/// The keys of the first nine accounts.
+const KEYS: [&str; 9] = [
+    secondary!("1"),
+    secondary!("2"),
+    secondary!("3"),
+    secondary!("4"),
+    secondary!("5"),
+    secondary!("6"),
+    secondary!("7"),
+    secondary!("8"),
+    secondary!("9"),
+];
 
 /// How often the accounts are asked whether they locked, unlocked or synced
 /// while a window shows them.
@@ -59,6 +79,11 @@ impl Global for Shared {}
 
 /// Starts asking for the accounts. Call once the backend is set up.
 pub fn init(cx: &mut App) {
+    cx.bind_keys(
+        KEYS.iter()
+            .enumerate()
+            .map(|(index, keys)| KeyBinding::new(keys, ShowAccount(index), None)),
+    );
     let accounts = cx.new(|cx| {
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -355,6 +380,86 @@ pub fn short_name(account: &Account, accounts: &[Account]) -> String {
     }
 }
 
+/// The account's name in the switcher, where all are in view: the part of
+/// its email before the @, or after it where another account shares that.
+fn switcher_label(account: &Account, accounts: &[Account]) -> String {
+    let full = name(account);
+    let others = || {
+        accounts
+            .iter()
+            .filter(|other| other.id != account.id)
+            .map(name)
+    };
+    // The same email on another server: the server says which.
+    // The same on the same server too: the profile's name.
+    let same = |other: &&Account| name(other) == full && other.id != account.id;
+    if accounts
+        .iter()
+        .filter(same)
+        .any(|other| other.server == account.server)
+    {
+        return format!("{full} · {}", account.id.profile());
+    }
+    if accounts.iter().any(|other| same(&other)) {
+        return format!("{full} · {}", server_name(&account.server));
+    }
+    let Some((local, domain)) = full.split_once('@').filter(|(local, _)| !local.is_empty()) else {
+        return full;
+    };
+    if others().all(|other| other.split('@').next() != Some(local)) {
+        local.to_string()
+    } else if others().all(|other| other.split_once('@').map(|(_, d)| d) != Some(domain)) {
+        domain.to_string()
+    } else {
+        full
+    }
+}
+
+/// Every account in view, each a click away, `shown` marked; none while
+/// there is only one: rows of the sidebar, or `compact` side by side.
+pub fn switcher(
+    accounts: &[Account],
+    shown: Option<&AccountId>,
+    compact: bool,
+    cx: &App,
+    choose: impl Fn(&AccountId, &mut Window, &mut App) + Clone + 'static,
+) -> Vec<gpui::AnyElement> {
+    if accounts.len() < 2 {
+        return Vec::new();
+    }
+    accounts
+        .iter()
+        .enumerate()
+        .map(|(index, account)| {
+            let id = gpui::ElementId::Name(format!("switch-{}", account.id.profile()).into());
+            let full = name(account);
+            let closed = match account.state {
+                LockState::Unlocked => None,
+                LockState::Locked => Some(IconName::Lock),
+                LockState::SignedOut => Some(IconName::Identity),
+            };
+            let selected = shown == Some(&account.id);
+            let label = switcher_label(account, accounts);
+            // The tip names the account in full: its server too where
+            // another has its email.
+            let named = if label.contains(" · ") {
+                &label
+            } else {
+                &full
+            };
+            let tip = format!("{named}, {}", state(account));
+            let keys = KEYS.get(index).copied();
+            let button = account_button(id, &full, label, closed, selected, compact, cx)
+                .accessibility_label(tip.clone())
+                .with_tooltip(tip, keys, cx);
+            let (choose, account) = (choose.clone(), account.id.clone());
+            button
+                .on_click(move |_, window, cx| choose(&account, window, cx))
+                .into_any_element()
+        })
+        .collect()
+}
+
 fn state(account: &Account) -> &'static str {
     match account.state {
         LockState::Unlocked => "Unlocked",
@@ -489,6 +594,43 @@ mod tests {
             Some(accounts[0].id.clone())
         );
         assert!(current(&[], None).is_none());
+    }
+
+    #[test]
+    fn the_switcher_names_tell_accounts_apart() {
+        let with_email = |profile: &str, email: &str| Account {
+            email: Some(email.into()),
+            ..account(profile, LockState::Unlocked)
+        };
+        let accounts = [
+            with_email("a", "alex@home.example"),
+            with_email("b", "alex@work.example"),
+            with_email("c", "sam@work.example"),
+            with_email("d", "kim@one.example"),
+            Account {
+                server: Server::BitwardenEu,
+                ..with_email("e", "kim@one.example")
+            },
+            with_email("f", "kim@one.example"),
+            with_email("g", "kim@one.example"),
+        ];
+        let labels: Vec<_> = accounts
+            .iter()
+            .map(|account| switcher_label(account, &accounts))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "home.example",
+                // The domain is another account's too.
+                "alex@work.example",
+                "sam",
+                "kim@one.example · d",
+                "kim@one.example · bitwarden.eu",
+                "kim@one.example · f",
+                "kim@one.example · g",
+            ]
+        );
     }
 
     #[test]

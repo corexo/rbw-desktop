@@ -29,7 +29,7 @@ use rbw_desktop_ui::{
 };
 
 use crate::CloseWindow;
-use crate::accounts::{self, Accounts};
+use crate::accounts::{self, Accounts, ShowAccount};
 use crate::backend::{self, Load};
 use crate::clipboard;
 use crate::copied::CopiedSlot;
@@ -431,6 +431,11 @@ impl QuickPanel {
         }
         if self.loaded.is_some() && !was_unlocked && self.tab == Tab::Passwords {
             self.focus_search(window, cx);
+        }
+        // The search field goes with the vault: the keyboard stays in the
+        // panel, for its keys.
+        if self.loaded.is_none() && was_unlocked {
+            window.focus(&self.focus, cx);
         }
         self.account = account;
         cx.notify();
@@ -869,6 +874,27 @@ impl QuickPanel {
         );
     }
 
+    /// Shows another account, here and in the main window.
+    fn show_account(&mut self, id: AccountId, cx: &mut Context<Self>) {
+        Accounts::global(cx).update(cx, |accounts, cx| {
+            accounts.choose(Some(id), cx);
+            // The main window follows the next answer.
+            accounts.refresh(cx);
+        });
+    }
+
+    fn show_account_action(
+        &mut self,
+        action: &ShowAccount,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let account = Accounts::global(cx).read(cx).list().get(action.0).cloned();
+        if let Some(account) = account {
+            self.show_account(account.id, cx);
+        }
+    }
+
     fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab == tab {
             return;
@@ -899,6 +925,14 @@ impl QuickPanel {
             Some(LockState::Locked) => self.render_locked(cx),
             Some(LockState::SignedOut) | None => self.render_signed_out(cx),
         };
+        // Unlocked, the accounts come after the search field, which
+        // Shift-Tab leaves for the tabs.
+        let switcher = self
+            .loaded
+            .is_none()
+            .then(|| self.render_switcher(cx))
+            .flatten()
+            .map(|switcher| switcher.pb(px(8.)));
         div()
             .key_context(PASSWORDS)
             .on_action(cx.listener(Self::select_next))
@@ -910,8 +944,28 @@ impl QuickPanel {
             .min_h_0()
             .flex()
             .flex_col()
+            .children(switcher)
             .child(body)
             .into_any_element()
+    }
+
+    /// Every account, a click away, when there are several.
+    fn render_switcher(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let view = cx.entity().downgrade();
+        let all = Accounts::global(cx).read(cx).list().to_vec();
+        let shown = self.account.as_ref().map(|account| &account.id);
+        let switcher = accounts::switcher(&all, shown, true, cx, move |id, _, cx| {
+            view.update(cx, |this, cx| this.show_account(id.clone(), cx))
+                .ok();
+        });
+        (!switcher.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(switcher)
+        })
     }
 
     fn render_items(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -953,6 +1007,7 @@ impl QuickPanel {
             .flex()
             .flex_col()
             .child(div().flex().child(search_field(&self.search)))
+            .children(self.render_switcher(cx).map(|switcher| switcher.pt(px(8.))))
             .child(
                 div()
                     .flex()
@@ -1637,6 +1692,7 @@ impl Render for QuickPanel {
             })
             .on_action(cx.listener(Self::close_action))
             .on_action(cx.listener(Self::lock))
+            .on_action(cx.listener(Self::show_account_action))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .relative()
             .size_full()

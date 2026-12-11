@@ -1245,6 +1245,16 @@ impl VaultView {
         );
     }
 
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn start_new_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_item(&NewItem, window, cx);
+    }
+
+    /// Whether the sheet is open, with what may not be saved yet.
+    pub(crate) fn editing(&self) -> bool {
+        self.editor.as_ref().and_then(WeakEntity::upgrade).is_some()
+    }
+
     /// Whether the sheet edits this item.
     fn edits(&self, item: &ItemId, cx: &App) -> bool {
         self.editor
