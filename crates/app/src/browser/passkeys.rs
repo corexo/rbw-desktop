@@ -9,8 +9,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::rand_core::OsRng;
-use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+use p256::elliptic_curve::Generate as _;
+use p256::elliptic_curve::sec1::ToSec1Point as _;
 use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, EncodePublicKey as _};
 use rbw_desktop_core::{
     AccountId, Backend, ItemContent, ItemData, ItemId, ItemKind, ItemSummary, Passkey, Secret,
@@ -307,7 +307,7 @@ pub fn create(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> 
     }
     let some = |key| Some(text(request, key).to_owned()).filter(|text| !text.is_empty());
 
-    let key = p256::SecretKey::random(&mut OsRng);
+    let key = p256::SecretKey::generate();
     let public = key.public_key();
     let (Ok(private), Ok(public_der)) = (key.to_pkcs8_der(), public.to_public_key_der()) else {
         return refuse("the passkey couldn't be made");
@@ -355,7 +355,7 @@ pub fn create(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> 
         backend.edit_item(&account, &item.id, &data)?;
     }
 
-    let point = public.to_encoded_point(false);
+    let point = public.to_sec1_point(false);
     let mut data = site.authenticator_data(PRESENT | WITH_CREDENTIAL, 0);
     // No model: the zeros say it isn't told, as without an attestation.
     data.extend([0; 16]);
