@@ -391,7 +391,16 @@ fn switcher_label(account: &Account, accounts: &[Account]) -> String {
             .map(name)
     };
     // The same email on another server: the server says which.
-    if others().any(|other| other == full) {
+    // The same on the same server too: the profile's name.
+    let same = |other: &&Account| name(other) == full && other.id != account.id;
+    if accounts
+        .iter()
+        .filter(same)
+        .any(|other| other.server == account.server)
+    {
+        return format!("{full} · {}", account.id.profile());
+    }
+    if accounts.iter().any(|other| same(&other)) {
         return format!("{full} · {}", server_name(&account.server));
     }
     let Some((local, domain)) = full.split_once('@').filter(|(local, _)| !local.is_empty()) else {
@@ -602,6 +611,8 @@ mod tests {
                 server: Server::BitwardenEu,
                 ..with_email("e", "kim@one.example")
             },
+            with_email("f", "kim@one.example"),
+            with_email("g", "kim@one.example"),
         ];
         let labels: Vec<_> = accounts
             .iter()
@@ -614,8 +625,10 @@ mod tests {
                 // The domain is another account's too.
                 "alex@work.example",
                 "sam",
-                "kim@one.example · bitwarden.com",
+                "kim@one.example · d",
                 "kim@one.example · bitwarden.eu",
+                "kim@one.example · f",
+                "kim@one.example · g",
             ]
         );
     }

@@ -619,10 +619,12 @@ impl MainWindow {
             }
             _ => false,
         };
+        // Nor one another vault replaces: its account may lock while it
+        // fades.
         let closes_vault = closed
             || matches!(
                 screen,
-                Screen::Lock(_) | Screen::SignIn(_) | Screen::Unavailable(_)
+                Screen::Lock(_) | Screen::SignIn(_) | Screen::Unavailable(_) | Screen::Vault(_)
             );
         let old = std::mem::replace(&mut self.screen, screen);
         self.leaving = match old {
@@ -907,6 +909,7 @@ mod tests {
         };
         press(cx, 1);
         assert_eq!(shown(cx), ids[1]);
+        assert!(cx.update(|_, cx| main.read(cx).leaving.is_none()));
         press(cx, 0);
         assert_eq!(shown(cx), ids[0]);
         // No ninth account.
