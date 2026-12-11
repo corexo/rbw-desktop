@@ -199,8 +199,8 @@ Every package bundles `rbw` and `rbw-agent`, built from the rbw-ng checkout
 in `RBW_NG` (only read; built into `target/package/rbw-ng`) where the app
 finds them (`crates/core/README.md`): off `PATH`, until the command line
 tool links the terminal's `rbw` to them. Releases bundle the revision in
-`packaging/rbw-ng-revision`; the scripts say when the checkout is at
-another. `packaging/lib.sh` holds what the scripts share: the app's id, name
+`packaging/rbw-ng-revision`, for now of the fork `corexo/rbw-ng`, which has
+passkeys; the scripts say when the checkout is at another. `packaging/lib.sh` holds what the scripts share: the app's id, name
 and version, read from the code, the rbw-ng build, and the licences every
 package carries: ours, rbw-ng's, the Inter font's, the Rust crates' of both
 as cargo-about lists them (`packaging/licenses`), and a `copyright` file
@@ -678,7 +678,20 @@ the extension `fastwarden@corexo.github.io` may start it.
 To load it: `about:debugging#/runtime/this-firefox` → *Load Temporary
 Add-on* → `browser/zen/manifest.json` (the Windows package has it in
 `browser-extension`). A temporary add-on is gone after a restart; to keep
-it, sign it on addons.mozilla.org as unlisted.
+it, sign it on addons.mozilla.org as unlisted. Each signature needs a new
+`version` in the manifest.
+
+**Passkeys.** The app is the authenticator (`crates/app/src/browser/passkeys.rs`):
+it makes the keys, signs, and writes the client data from the address the
+browser gives `background.js`, so neither the page nor the extension sees a
+private key or names another website. `passkeys-page.js` runs in the page
+and stands before `navigator.credentials`; `passkeys.js` shows the choice in
+the extension's own world, for the top page only. A click there, with the
+vault unlocked, counts as the person's verification. Whatever the app
+doesn't do (nothing stored, other algorithms, "Use the browser instead")
+goes to the browser. Passkeys are kept in Bitwarden's format, at most one
+made per login, since the official clients use only a login's first.
+`browser/test/passkeys.sh` runs all of it but Firefox itself.
 
 ## Windows
 
