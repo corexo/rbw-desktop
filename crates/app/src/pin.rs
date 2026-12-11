@@ -97,8 +97,11 @@ pub fn set(secret: Secret, cx: &mut App) -> Task<Result<()>> {
         .collect();
     let call = backend::call(cx, move |backend| {
         let key = store.set(&secret)?;
+        // one that can't join is unlocked with its password, as before
         for account in &unlocked {
-            seal(backend, &store, &key, account)?;
+            if let Err(error) = seal(backend, &store, &key, account) {
+                log::warn!("the PIN can't unlock the account: {error}");
+            }
         }
         Ok(key)
     });

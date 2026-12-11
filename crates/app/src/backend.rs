@@ -218,6 +218,9 @@ pub fn describe(error: &Error) -> &'static str {
         Error::ReadOnly => "This item can't be changed.",
         Error::InvalidItem(_) => "Some details of the item aren't valid.",
         Error::Server(_) => "The server refused the request.",
+        Error::WrongPin { .. } => "Incorrect PIN. Try again.",
+        Error::NoPin => "No PIN is set. Use your master password.",
+        Error::SessionInvalid => "The PIN no longer unlocks this account.",
         Error::PasswordRequired | Error::RepromptRequired => {
             "This needs your master password again."
         }
