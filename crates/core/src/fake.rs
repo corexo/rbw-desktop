@@ -33,6 +33,8 @@ pub enum Operation {
     Unlock,
     UnlockWithTouchId,
     Lock,
+    NewSession,
+    UnlockWithSession,
     Sync,
     Items,
     Item,
@@ -94,6 +96,8 @@ struct FakeAccount {
     touch_id_ready: bool,
     // set once register_device took the API key
     registered: bool,
+    // the session that unlocks it again, as rbw-agent keeps
+    session: Option<String>,
     last_use: Instant,
     last_sync: Option<SystemTime>,
     settings: AccountSettings,
@@ -391,6 +395,7 @@ impl FakeAccount {
             state: LockState::Locked,
             touch_id_ready: false,
             registered: true,
+            session: None,
             last_use: Instant::now(),
             last_sync: Some(SystemTime::now() - Duration::from_secs(600)),
             settings: AccountSettings {
@@ -712,6 +717,7 @@ impl Backend for FakeBackend {
             state: LockState::SignedOut,
             touch_id_ready: false,
             registered: false,
+            session: None,
             last_use: Instant::now(),
             last_sync: None,
             settings: AccountSettings {
@@ -802,6 +808,39 @@ impl Backend for FakeBackend {
     }
 
     fn lock(&self, account: &AccountId) -> Result<()> {
+        let mut state = self.call(Operation::Lock)?;
+        let account = state.account_mut(account)?;
+        account.session = None;
+        if account.state == LockState::Unlocked {
+            account.lock();
+        }
+        Ok(())
+    }
+
+    fn new_session(&self, account: &AccountId) -> Result<Secret> {
+        let mut state = self.call(Operation::NewSession)?;
+        let account = state.unlocked(account)?;
+        let session = format!("session-{}-{}", account.id.profile(), rand::random::<u64>());
+        account.session = Some(session.clone());
+        Ok(Secret::new(session))
+    }
+
+    fn unlock_with_session(&self, account: &AccountId, session: &Secret) -> Result<()> {
+        let mut state = self.call(Operation::UnlockWithSession)?;
+        let account = state.account_mut(account)?;
+        match account.state {
+            LockState::SignedOut => Err(Error::NotSignedIn),
+            LockState::Unlocked => Ok(()),
+            LockState::Locked if account.session.as_deref() == Some(session.expose()) => {
+                account.state = LockState::Unlocked;
+                account.last_use = Instant::now();
+                Ok(())
+            }
+            LockState::Locked => Err(Error::SessionInvalid),
+        }
+    }
+
+    fn lock_keeping_session(&self, account: &AccountId) -> Result<()> {
         let mut state = self.call(Operation::Lock)?;
         let account = state.account_mut(account)?;
         if account.state == LockState::Unlocked {
