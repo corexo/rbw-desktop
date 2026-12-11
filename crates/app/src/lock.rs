@@ -222,12 +222,13 @@ impl LockScreen {
         self.task = cx.spawn_in(window, async move |this, cx| {
             let result = unlocking.await;
             this.update_in(cx, |this, window, cx| {
-                // the PIN unlocked others, not this one: its password changed
-                let result = result.and_then(|()| {
-                    if pin::covers(&this.account.id, cx) {
-                        Ok(())
-                    } else {
-                        Err(Error::SessionInvalid)
+                // the PIN unlocked others, not this one
+                let result = result.and_then(|failed| {
+                    match failed.into_iter().find(|(id, _)| *id == this.account.id) {
+                        Some((_, error)) => Err(error),
+                        // dropped out, as its password changed
+                        None if !pin::covers(&this.account.id, cx) => Err(Error::SessionInvalid),
+                        None => Ok(()),
                     }
                 });
                 this.answered(result, window, cx);

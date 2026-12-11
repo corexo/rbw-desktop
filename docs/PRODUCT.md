@@ -66,7 +66,8 @@ find a password, copy it and save a new one without reading anything.
   for at once, from the lock screen, also after a restart; "Use Master
   Password" there switches back. It keeps each account's rbw session key,
   sealed with a key that Argon2id of the PIN and a secret of this
-  computer's account open (DPAPI on Windows, a private file elsewhere).
+  computer's account open (DPAPI on Windows, the login keychain on macOS,
+  a private file on Linux).
   An account unlocked with its password while the app runs joins it, one
   signed out of or whose password changed drops out, and five wrong PINs in
   a row remove it. Accounts it unlocks lock with `rbw lock --keep-session`.

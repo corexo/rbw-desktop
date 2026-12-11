@@ -103,21 +103,21 @@ pub fn set(secret: Secret, cx: &mut App) -> Task<Result<()>> {
                 log::warn!("the PIN can't unlock the account: {error}");
             }
         }
-        Ok(key)
+        Ok((key, ()))
     });
     finish(call, cx)
 }
 
-/// Unlocks every account the PIN unlocks. Fails with the first error when
-/// none unlocks, and with [`Error::WrongPin`] or [`Error::NoPin`] as
-/// [`PinStore::open`] does.
-pub fn unlock(secret: Secret, cx: &mut App) -> Task<Result<()>> {
+/// Unlocks every account the PIN unlocks, and says which failed and how.
+/// Fails with the first error when none unlocks, and with
+/// [`Error::WrongPin`] or [`Error::NoPin`] as [`PinStore::open`] does.
+pub fn unlock(secret: Secret, cx: &mut App) -> Task<Result<Vec<(AccountId, Error)>>> {
     let Some(store) = pin(cx).store.clone() else {
         return Task::ready(Err(Error::NoPin));
     };
     let call = backend::call(cx, move |backend| {
         let key = store.open(&secret)?;
-        let mut failed = None;
+        let mut failed = vec![];
         let mut unlocked = false;
         for profile in store.accounts() {
             let account = AccountId::new(profile.clone());
@@ -131,13 +131,16 @@ pub fn unlock(secret: Secret, cx: &mut App) -> Task<Result<()>> {
                 Err(Error::SessionInvalid | Error::NotSignedIn | Error::AccountNotFound) => {
                     store.forget(&profile)?;
                 }
-                Err(error) => failed = failed.or(Some(error)),
+                Err(error) => failed.push((account, error)),
             }
         }
-        match failed {
-            Some(error) if !unlocked => Err(error),
-            _ if !unlocked => Err(Error::NoPin),
-            _ => Ok(key),
+        if unlocked {
+            Ok((key, failed))
+        } else {
+            Err(failed
+                .into_iter()
+                .next()
+                .map_or(Error::NoPin, |(_, error)| error))
         }
     });
     let task = finish(call, cx);
@@ -173,11 +176,11 @@ pub fn lock(
 ) -> impl FnOnce(&dyn Backend) -> Result<()> + Send + use<> {
     let keep = covers(&account, cx);
     move |backend| {
-        if keep {
-            backend.lock_keeping_session(&account)
-        } else {
-            backend.lock(&account)
+        // an rbw without --keep-session still locks
+        if keep && backend.lock_keeping_session(&account).is_ok() {
+            return Ok(());
         }
+        backend.lock(&account)
     }
 }
 
@@ -206,13 +209,16 @@ fn seal(backend: &dyn Backend, store: &PinStore, key: &PinKey, account: &Account
 }
 
 /// Keeps the key once `call` gives it.
-fn finish(call: Task<Result<PinKey>>, cx: &mut App) -> Task<Result<()>> {
+fn finish<T: 'static>(call: Task<Result<(PinKey, T)>>, cx: &mut App) -> Task<Result<T>> {
     cx.spawn(async move |cx| {
         let result = call.await;
         cx.update(|cx| {
-            let result = result.map(|key| pin(cx).key = Some(Arc::new(key)));
+            let result = result.map(|(opened, done)| {
+                pin(cx).key = Some(Arc::new(opened));
+                done
+            });
             // too many wrong ones removed it
-            if result == Err(Error::NoPin) {
+            if matches!(result, Err(Error::NoPin)) {
                 pin(cx).key = None;
             }
             reread(cx);

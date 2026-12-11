@@ -20,3 +20,7 @@ zeroize = "1.8.2"
 [target.'cfg(windows)'.dependencies]
 # DPAPI keeps the PIN's secret for this Windows account.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The login keychain keeps the PIN's secret.
+security-framework = "3.7.0"

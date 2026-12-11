@@ -3,7 +3,7 @@
 //! Each account's rbw session key ([`Backend::new_session`]) is kept here,
 //! sealed with one random key. That key is sealed with the PIN: Argon2id
 //! of the PIN, with a secret of this computer's account mixed in, which
-//! Windows protects with DPAPI. Wrong PINs are counted in the file, and the
+//! Windows protects with DPAPI and macOS keeps in the login keychain. Wrong PINs are counted in the file, and the
 //! fifth one removes it, after which the master passwords are needed again.
 //!
 //! The limit: whoever can run programs as this user can copy the files and
@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
@@ -51,6 +52,8 @@ struct Sealed {
 pub struct PinStore {
     file: PathBuf,
     device: PathBuf,
+    /// Held over each change, so that two never mix.
+    changing: Mutex<()>,
 }
 
 impl PinStore {
@@ -58,7 +61,12 @@ impl PinStore {
         Self {
             file: dir.join("pin.json"),
             device: dir.join("pin-device.bin"),
+            changing: Mutex::new(()),
         }
+    }
+
+    fn changing(&self) -> MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn is_set(&self) -> bool {
@@ -80,6 +88,7 @@ impl PinStore {
                 "a PIN has at least {MIN_LENGTH} characters"
             )));
         }
+        let _changing = self.changing();
         let device = device::create(&self.device)?;
         let mut key = Zeroizing::new([0u8; 32]);
         rand::rng().fill_bytes(key.as_mut());
@@ -101,10 +110,11 @@ impl PinStore {
     /// [`Error::WrongPin`], the last of [`TRIES`] with [`Error::NoPin`] as
     /// it removes the PIN.
     pub fn open(&self, pin: &Secret) -> Result<PinKey> {
+        let _changing = self.changing();
         let mut file = self.read().ok_or(Error::NoPin)?;
         let Some(device) = device::read(&self.device) else {
             // made on another computer, or its secret is gone
-            self.remove()?;
+            self.remove_files()?;
             return Err(Error::NoPin);
         };
         let derived = derive(pin, &file.salt, &device)?;
@@ -121,7 +131,7 @@ impl PinStore {
             _ => {
                 file.failures += 1;
                 if file.failures >= TRIES {
-                    self.remove()?;
+                    self.remove_files()?;
                     return Err(Error::NoPin);
                 }
                 self.write(&file)?;
@@ -134,6 +144,7 @@ impl PinStore {
 
     /// Keeps `session` for `profile`, for the PIN to unlock it.
     pub fn seal(&self, key: &PinKey, profile: &str, session: &Secret) -> Result<()> {
+        let _changing = self.changing();
         let mut file = self.read().ok_or(Error::NoPin)?;
         let sealed = seal(&key.0, profile.as_bytes(), session.expose().as_bytes())?;
         file.accounts.insert(profile.to_string(), sealed);
@@ -149,6 +160,7 @@ impl PinStore {
 
     /// Forgets `profile`'s session, as when it signs out.
     pub fn forget(&self, profile: &str) -> Result<()> {
+        let _changing = self.changing();
         let Some(mut file) = self.read() else {
             return Ok(());
         };
@@ -160,6 +172,12 @@ impl PinStore {
 
     /// Removes the PIN, with the sessions it kept.
     pub fn remove(&self) -> Result<()> {
+        let _changing = self.changing();
+        self.remove_files()
+    }
+
+    fn remove_files(&self) -> Result<()> {
+        device::remove(&self.device);
         for path in [&self.file, &self.device] {
             match std::fs::remove_file(path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -248,7 +266,7 @@ mod device {
         let mut secret = Zeroizing::new(vec![0u8; 32]);
         rand::rng().fill_bytes(&mut secret);
         let stored = protect(&secret)?;
-        let _ = std::fs::remove_file(path);
+        remove(path);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|error| Error::Other(format!("can't save the PIN: {error}")))?;
@@ -274,17 +292,57 @@ mod device {
         unprotect(&std::fs::read(path).ok()?)
     }
 
-    // shortcut: on macOS and Linux the secret is a file only this user can
-    // read; the Keychain or the Secret Service would keep it from a copy
-    // of the disk too.
-    #[cfg(not(windows))]
+    /// Removes the secret kept in `path`, wherever it is.
+    pub fn remove(path: &Path) {
+        if let Ok(stored) = std::fs::read(path) {
+            discard(&stored);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    // shortcut: on Linux the secret is a file only this user can read; the
+    // Secret Service would keep it from a copy of the disk too.
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn protect(secret: &[u8]) -> Result<Vec<u8>> {
         Ok(secret.to_vec())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn unprotect(stored: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         (stored.len() == 32).then(|| Zeroizing::new(stored.to_vec()))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn discard(_stored: &[u8]) {}
+
+    /// The login keychain keeps the secret; the file names its item.
+    #[cfg(target_os = "macos")]
+    const SERVICE: &str = "io.github.timothefcn.RbwDesktop.pin";
+
+    #[cfg(target_os = "macos")]
+    fn protect(secret: &[u8]) -> Result<Vec<u8>> {
+        let mut id = [0u8; 16];
+        rand::rng().fill_bytes(&mut id);
+        let name: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+        security_framework::passwords::set_generic_password(SERVICE, &name, secret)
+            .map_err(|error| Error::Other(format!("the keychain can't keep the PIN: {error}")))?;
+        Ok(name.into_bytes())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn unprotect(stored: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        let name = std::str::from_utf8(stored).ok()?;
+        security_framework::passwords::get_generic_password(SERVICE, name)
+            .ok()
+            .filter(|secret| secret.len() == 32)
+            .map(Zeroizing::new)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn discard(stored: &[u8]) {
+        if let Ok(name) = std::str::from_utf8(stored) {
+            let _ = security_framework::passwords::delete_generic_password(SERVICE, name);
+        }
     }
 
     /// DPAPI: only this Windows account, on this computer, can unprotect.
@@ -392,6 +450,24 @@ mod tests {
         assert_eq!(store.open(&Secret::new("000000")).err(), Some(Error::NoPin));
         assert!(!store.is_set());
         assert_eq!(store.open(&Secret::new("123456")).err(), Some(Error::NoPin));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sessions_sealed_at_once_all_stay() {
+        let (store, dir) = store();
+        let key = store.set(&Secret::new("123456")).unwrap();
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let (store, key) = (&store, &key);
+                scope.spawn(move || {
+                    store
+                        .seal(key, &format!("p{n}"), &Secret::new("session"))
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(store.accounts().len(), 8);
         let _ = std::fs::remove_dir_all(dir);
     }
 
