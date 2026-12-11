@@ -1,12 +1,12 @@
 #!/bin/sh
-# Makes and uses passkeys in Chromium with the extension's two page scripts,
-# through the app and rbw-ng, against a throwaway Vaultwarden in Docker:
+# Makes and uses passkeys in Chromium with the extension, through the app
+# and rbw-ng, against a throwaway Vaultwarden in Docker:
 #
 #     RBW_NG=~/src/rbw-ng CHROMIUM=/usr/bin/chromium browser/test/passkeys.sh
 #
 # It needs Python with `playwright` and `cryptography` ($PYTHON to name
 # another), and runs in a HOME of its own. What it can't show is Firefox
-# itself: background.js, native messaging and the MAIN world are stand-ins.
+# itself: passkeys.py makes the extension one Chromium takes.
 set -eu
 : "${RBW_NG:?set RBW_NG to an rbw-ng checkout}"
 : "${CHROMIUM:?set CHROMIUM to a Chromium}"

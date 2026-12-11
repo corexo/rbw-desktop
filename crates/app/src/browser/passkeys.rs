@@ -281,6 +281,18 @@ pub fn check(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> {
     }))
 }
 
+/// Puts a passkey into a login just read, which may have got one since it
+/// was listed, or have some that couldn't be read: those stay.
+fn add(data: &mut ItemData, passkey: Passkey) -> Result<(), Refusal> {
+    match &mut data.content {
+        ItemContent::Login(login) if login.passkeys.as_ref().is_some_and(Vec::is_empty) => {
+            login.passkeys = Some(vec![passkey]);
+            Ok(())
+        }
+        _ => refuse("the login has a passkey already"),
+    }
+}
+
 /// Makes a passkey for the page and saves it, in the login chosen or in a
 /// new one. The page gets it only once the server has it.
 pub fn create(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> {
@@ -339,9 +351,7 @@ pub fn create(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> 
             return refuse("the login changed meanwhile");
         };
         let mut data = backend.item(&account, &item.id)?.data;
-        if let ItemContent::Login(login) = &mut data.content {
-            login.passkeys = Some(vec![passkey]);
-        }
+        add(&mut data, passkey)?;
         backend.edit_item(&account, &item.id, &data)?;
     }
 
@@ -515,6 +525,24 @@ mod tests {
                 .iter()
                 .all(|it| it["id"] != login["id"])
         );
+    }
+
+    #[test]
+    fn a_passkey_never_replaces_one() {
+        let mut data = ItemData::new(ItemKind::Login);
+        let mut with = |passkeys| {
+            if let ItemContent::Login(login) = &mut data.content {
+                login.passkeys = passkeys;
+            }
+            let before = data.clone();
+            let added = add(&mut data, Passkey::default()).is_ok();
+            assert_eq!(added, data != before);
+            added
+        };
+        assert!(with(Some(vec![])));
+        // saved meanwhile by another client, or not readable
+        assert!(!with(Some(vec![Passkey::default()])));
+        assert!(!with(None));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // Runs as part of the page: offers Fastwarden's passkeys where the page asks
-// the browser for one. passkeys.js shows the choice; whatever Fastwarden
+// the browser for one. The extension asks the user; whatever Fastwarden
 // doesn't do goes to the browser, as if this weren't here.
 
 (() => {
@@ -49,6 +49,18 @@
         resolve({});
       }
     });
+  }
+
+  // The browser asks only for a page that has the focus, which goes back to
+  // it once the extension's window is closed.
+  async function afterOurs(answer, browserCall) {
+    if (answer.asked && !document.hasFocus()) {
+      await new Promise((resolve) => {
+        window.addEventListener("focus", resolve, { once: true });
+        setTimeout(resolve, 2000);
+      });
+    }
+    return browserCall();
   }
 
   // What the page gets: objects of the browser's own classes, with the
@@ -130,12 +142,14 @@
     }
     if (options.mediation === "conditional") return suggested(options, message);
     const answer = await ask(message, options.signal);
-    return answer.credential ? signedIn(answer.credential) : browserGet(options);
+    return answer.credential ? signedIn(answer.credential) : afterOurs(answer, () => browserGet(options));
   };
 
   credentials.create = async (options) => {
     const asked = options?.publicKey;
     if (!asked || options.signal?.aborted || options.mediation === "conditional") return browserCreate(options);
+    // a security key or phone is the browser's to ask for
+    if (asked.authenticatorSelection?.authenticatorAttachment === "cross-platform") return browserCreate(options);
     let message;
     try {
       message = {
@@ -154,7 +168,7 @@
     }
     const answer = await ask(message, options.signal);
     if (answer.excluded) throw new DOMException("There is a passkey for this account already.", "InvalidStateError");
-    if (!answer.credential) return browserCreate(options);
+    if (!answer.credential) return afterOurs(answer, () => browserCreate(options));
     return created(answer.credential, asked.extensions?.credProps ? { credProps: { rk: true } } : {});
   };
 

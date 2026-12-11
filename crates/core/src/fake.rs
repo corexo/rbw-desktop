@@ -581,8 +581,12 @@ fn summary(item: &Item, modified: SystemTime) -> ItemSummary {
     }
 }
 
-// Saves what the real backend derives from a private key.
+// Saves what the real backend derives from a private key, and reads a
+// login's passkeys as it does: none, not unknown.
 fn complete(mut data: ItemData) -> ItemData {
+    if let ItemContent::Login(login) = &mut data.content {
+        login.passkeys.get_or_insert_default();
+    }
     if let ItemContent::SshKey(key) = &mut data.content
         && key.public_key.is_empty()
     {
@@ -883,14 +887,14 @@ impl Backend for FakeBackend {
         if item.kind() != data.content.kind() {
             return Err(Error::InvalidItem("an item's kind can't change".into()));
         }
-        let mut data = complete(data.clone());
+        let mut data = data.clone();
         if let (ItemContent::Login(old), ItemContent::Login(new)) =
             (&mut item.data.content, &mut data.content)
             && new.passkeys.is_none()
         {
             new.passkeys = old.passkeys.take();
         }
-        item.data = data;
+        item.data = complete(data);
         let id = item.id.clone();
         account.modified.insert(id.clone(), SystemTime::now());
         let modified = account.modified(&id);
@@ -1356,6 +1360,7 @@ mod tests {
         data.content = ItemContent::Login(Login {
             username: "me".into(),
             password: "pw".into(),
+            passkeys: Some(vec![]),
             ..Login::default()
         });
         let created = fake.create_item(&id, &data).unwrap();

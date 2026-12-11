@@ -164,7 +164,7 @@ impl Vault {
                     uri: website.to_string(),
                     matching: None,
                 }],
-                passkeys: None,
+                passkeys: Some(vec![]),
             }),
         )
     }

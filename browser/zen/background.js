@@ -61,14 +61,11 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
       }
       return checked;
     }
-    // Passkeys, for the page itself only, not its frames: the app checks
-    // them against the address the browser gives, not one from the page.
+    // Which passkeys there are, to suggest one; passkeys-background.js
+    // does the rest. Not for a page's frames.
     case "passkeys":
-    case "passkey-get":
-    case "passkey-check":
-    case "passkey-create":
       if (sender.frameId !== 0) return { error: "request" };
-      return ask({ ...message, url: sender.url });
+      return ask({ type: "passkeys", rpId: message.rpId, allow: message.allow, url: sender.url });
     case "hello":
       return ask({ type: "hello" });
     // The page asks again once it has loaded, after the form sent it away.

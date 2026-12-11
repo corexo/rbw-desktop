@@ -685,9 +685,12 @@ it, sign it on addons.mozilla.org as unlisted. Each signature needs a new
 it makes the keys, signs, and writes the client data from the address the
 browser gives `background.js`, so neither the page nor the extension sees a
 private key or names another website. `passkeys-page.js` runs in the page
-and stands before `navigator.credentials`; `passkeys.js` shows the choice in
-the extension's own world, for the top page only. A click there, with the
-vault unlocked, counts as the person's verification. Whatever the app
+and stands before `navigator.credentials`, for the top page only.
+`passkeys-background.js` asks in a window of the extension's own
+(`passkey.html`), which the page can't cover or click: a choice there, with
+the vault unlocked, counts as the person's verification, and nothing is
+signed or saved without one. What `passkeys.js` suggests in a corner of the
+page is only an offer, confirmed in that window too. Whatever the app
 doesn't do (nothing stored, other algorithms, "Use the browser instead")
 goes to the browser. Passkeys are kept in Bitwarden's format, at most one
 made per login, since the official clients use only a login's first.
