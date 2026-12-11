@@ -181,8 +181,10 @@ find a password, copy it and save a new one without reading anything.
   `browser/zen`, loaded by hand: no store listing, no Chromium yet.
 * Windows is a preview from CI, on a fork of rbw-ng until its Windows port is
   merged there: no installer or command line tool yet.
-* Attachments, Sends, passkeys and organization administration are out of
-  scope until rbw-ng supports them.
+* Attachments, Sends and organization administration are out of scope until
+  rbw-ng supports them.
+* Passkeys only in the browser, through the extension: the app's windows
+  neither show nor remove them.
 
 ## How it relates to rbw-ng
 

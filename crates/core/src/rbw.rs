@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use command_line::Link;
 use icons::IconCache;
+pub use json::format_time;
 use json::{ItemJson, ProfileJson, ProfileStatusJson, StatusJson};
 pub use process::RBW_ENV;
 use process::{Failure, Rbw, Wait};

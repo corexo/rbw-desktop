@@ -5,6 +5,8 @@
 //! its own. Only the extension named in the manifest written here can start
 //! it this way.
 
+mod passkeys;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -87,6 +89,12 @@ fn answer(backend: &dyn Backend, request: &Value) -> Value {
             (!text("id").is_empty())
                 .then(|| (AccountId::new(text("account")), ItemId(text("id").into()))),
         ),
+        "passkeys" => passkeys::list(backend, request),
+        "passkey-get" => passkeys::sign_in(backend, request),
+        "passkey-check" => passkeys::check(backend, request),
+        "passkey-create" => passkeys::create(backend, request),
+        // only whether this program answers
+        "hello" => Ok(json!({})),
         other => Err(Refusal::Request(format!("unknown request {other:?}"))),
     };
     result.unwrap_or_else(|refusal| match refusal {

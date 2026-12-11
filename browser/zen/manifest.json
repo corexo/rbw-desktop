@@ -1,16 +1,18 @@
 {
   "manifest_version": 2,
   "name": "Fastwarden",
-  "version": "0.1.0",
-  "description": "Fills in and saves logins with the Fastwarden app on this computer.",
+  "version": "0.2.0",
+  "description": "Fills in and saves logins and passkeys with the Fastwarden app on this computer.",
   "browser_specific_settings": {
-    "gecko": { "id": "fastwarden@corexo.github.io", "strict_min_version": "115.0" }
+    "gecko": { "id": "fastwarden@corexo.github.io", "strict_min_version": "128.0" }
   },
   "icons": { "48": "icon.png", "128": "icon.png" },
   "permissions": ["nativeMessaging", "activeTab", "tabs", "<all_urls>"],
-  "background": { "scripts": ["background.js"] },
+  "background": { "scripts": ["background.js", "passkeys-background.js"] },
   "content_scripts": [
-    { "matches": ["http://*/*", "https://*/*"], "js": ["content.js"], "all_frames": true, "run_at": "document_idle" }
+    { "matches": ["http://*/*", "https://*/*"], "js": ["content.js"], "all_frames": true, "run_at": "document_idle" },
+    { "matches": ["http://*/*", "https://*/*"], "js": ["passkeys.js"], "run_at": "document_start" },
+    { "matches": ["http://*/*", "https://*/*"], "js": ["passkeys-page.js"], "run_at": "document_start", "world": "MAIN" }
   ],
   "browser_action": {
     "default_title": "Fastwarden",

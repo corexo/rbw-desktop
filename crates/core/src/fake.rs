@@ -16,8 +16,8 @@ use rand::seq::IndexedRandom as _;
 use crate::{
     Account, AccountId, AccountSettings, Backend, CommandLineTool, Error, Folder, FolderId,
     GeneratorOptions, Item, ItemContent, ItemData, ItemId, ItemSummary, LockState, LoginCode,
-    OtherRbw, Preferences, Result, Secret, Server, SshAgentStatus, SshKeySummary, SshService,
-    SshUses, ToolState, TwoStepMethod, VerificationCode, WebsiteIcon, icon, ssh,
+    OtherRbw, Passkey, Preferences, Result, Secret, Server, SshAgentStatus, SshKeySummary,
+    SshService, SshUses, ToolState, TwoStepMethod, VerificationCode, WebsiteIcon, icon, ssh,
 };
 
 /// A call to the backend, to make that one fail or wait.
@@ -554,6 +554,10 @@ fn summary(item: &Item, modified: SystemTime) -> ItemSummary {
         ItemContent::Identity(identity) => (Some(identity.full_name()), vec![], false),
         ItemContent::SshKey(key) => (ssh::key_subtitle(&key.public_key), vec![], false),
     };
+    let passkeys = match &item.data.content {
+        ItemContent::Login(login) => login.passkeys.as_deref().unwrap_or_default(),
+        _ => &[],
+    };
     ItemSummary {
         id: item.id.clone(),
         kind: item.kind(),
@@ -567,11 +571,22 @@ fn summary(item: &Item, modified: SystemTime) -> ItemSummary {
         editable: item.editable,
         reprompt: item.reprompt,
         modified: Some(modified),
+        passkeys: passkeys
+            .iter()
+            .map(|passkey| Passkey {
+                private_key: Secret::default(),
+                ..passkey.clone()
+            })
+            .collect(),
     }
 }
 
-// Saves what the real backend derives from a private key.
+// Saves what the real backend derives from a private key, and reads a
+// login's passkeys as it does: none, not unknown.
 fn complete(mut data: ItemData) -> ItemData {
+    if let ItemContent::Login(login) = &mut data.content {
+        login.passkeys.get_or_insert_default();
+    }
     if let ItemContent::SshKey(key) = &mut data.content
         && key.public_key.is_empty()
     {
@@ -872,7 +887,14 @@ impl Backend for FakeBackend {
         if item.kind() != data.content.kind() {
             return Err(Error::InvalidItem("an item's kind can't change".into()));
         }
-        item.data = complete(data.clone());
+        let mut data = data.clone();
+        if let (ItemContent::Login(old), ItemContent::Login(new)) =
+            (&mut item.data.content, &mut data.content)
+            && new.passkeys.is_none()
+        {
+            new.passkeys = old.passkeys.take();
+        }
+        item.data = complete(data);
         let id = item.id.clone();
         account.modified.insert(id.clone(), SystemTime::now());
         let modified = account.modified(&id);
@@ -1338,6 +1360,7 @@ mod tests {
         data.content = ItemContent::Login(Login {
             username: "me".into(),
             password: "pw".into(),
+            passkeys: Some(vec![]),
             ..Login::default()
         });
         let created = fake.create_item(&id, &data).unwrap();

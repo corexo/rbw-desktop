@@ -76,7 +76,7 @@ https://github.com/TimotheFCN/rbw-desktop
 $app_name: MIT, in LICENSE.
 
 It bundles rbw and rbw-agent from rbw-ng, built from revision
-$rbw_ng_revision of https://github.com/TimotheFCN/rbw-ng: MIT, in
+$rbw_ng_revision of https://github.com/corexo/rbw-ng: MIT, in
 LICENSE.rbw-ng.
 
 It bundles the Inter font: SIL Open Font License 1.1, in LICENSE.Inter.
