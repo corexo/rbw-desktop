@@ -1570,6 +1570,7 @@ mod tests {
             reprompt: false,
             editable: true,
             modified: None,
+            passkeys: vec![],
         };
         let cards = provisional_cards(&summary);
         assert_eq!(

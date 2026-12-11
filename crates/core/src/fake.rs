@@ -16,8 +16,8 @@ use rand::seq::IndexedRandom as _;
 use crate::{
     Account, AccountId, AccountSettings, Backend, CommandLineTool, Error, Folder, FolderId,
     GeneratorOptions, Item, ItemContent, ItemData, ItemId, ItemSummary, LockState, LoginCode,
-    OtherRbw, Preferences, Result, Secret, Server, SshAgentStatus, SshKeySummary, SshService,
-    SshUses, ToolState, TwoStepMethod, VerificationCode, WebsiteIcon, icon, ssh,
+    OtherRbw, Passkey, Preferences, Result, Secret, Server, SshAgentStatus, SshKeySummary,
+    SshService, SshUses, ToolState, TwoStepMethod, VerificationCode, WebsiteIcon, icon, ssh,
 };
 
 /// A call to the backend, to make that one fail or wait.
@@ -554,6 +554,10 @@ fn summary(item: &Item, modified: SystemTime) -> ItemSummary {
         ItemContent::Identity(identity) => (Some(identity.full_name()), vec![], false),
         ItemContent::SshKey(key) => (ssh::key_subtitle(&key.public_key), vec![], false),
     };
+    let passkeys = match &item.data.content {
+        ItemContent::Login(login) => login.passkeys.as_deref().unwrap_or_default(),
+        _ => &[],
+    };
     ItemSummary {
         id: item.id.clone(),
         kind: item.kind(),
@@ -567,6 +571,13 @@ fn summary(item: &Item, modified: SystemTime) -> ItemSummary {
         editable: item.editable,
         reprompt: item.reprompt,
         modified: Some(modified),
+        passkeys: passkeys
+            .iter()
+            .map(|passkey| Passkey {
+                private_key: Secret::default(),
+                ..passkey.clone()
+            })
+            .collect(),
     }
 }
 
@@ -872,7 +883,14 @@ impl Backend for FakeBackend {
         if item.kind() != data.content.kind() {
             return Err(Error::InvalidItem("an item's kind can't change".into()));
         }
-        item.data = complete(data.clone());
+        let mut data = complete(data.clone());
+        if let (ItemContent::Login(old), ItemContent::Login(new)) =
+            (&mut item.data.content, &mut data.content)
+            && new.passkeys.is_none()
+        {
+            new.passkeys = old.passkeys.take();
+        }
+        item.data = data;
         let id = item.id.clone();
         account.modified.insert(id.clone(), SystemTime::now());
         let modified = account.modified(&id);

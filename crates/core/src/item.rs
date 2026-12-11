@@ -48,6 +48,8 @@ pub struct ItemSummary {
     pub editable: bool,
     /// When the item was last changed, as its server says.
     pub modified: Option<SystemTime>,
+    /// A login's passkeys, without their private keys.
+    pub passkeys: Vec<Passkey>,
 }
 
 /// One item with its secrets.
@@ -143,6 +145,69 @@ pub struct Login {
     /// [`Backend::verification_code`](crate::Backend::verification_code).
     pub totp: Secret,
     pub websites: Vec<Website>,
+    /// `None` in an edit leaves the login's passkeys as they are.
+    pub passkeys: Option<Vec<Passkey>>,
+}
+
+/// A login's passkey, with Bitwarden's names and text for its values. They
+/// are kept as they came, so that an edit sends back what was there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Passkey {
+    /// A UUID, or `b64.` and the id in base64url.
+    #[serde(deserialize_with = "or_empty")]
+    pub credential_id: String,
+    #[serde(deserialize_with = "or_empty")]
+    pub key_type: String,
+    #[serde(deserialize_with = "or_empty")]
+    pub key_algorithm: String,
+    #[serde(deserialize_with = "or_empty")]
+    pub key_curve: String,
+    /// PKCS#8 in base64url; empty in an [`ItemSummary`].
+    #[serde(rename = "keyValue", deserialize_with = "or_empty")]
+    pub private_key: Secret,
+    #[serde(deserialize_with = "or_empty")]
+    pub rp_id: String,
+    /// The website's id of the user, in base64url.
+    pub user_handle: Option<String>,
+    pub user_name: Option<String>,
+    #[serde(deserialize_with = "or_empty")]
+    pub counter: String,
+    pub rp_name: Option<String>,
+    pub user_display_name: Option<String>,
+    /// "true" when it can sign in without a username.
+    #[serde(deserialize_with = "or_empty")]
+    pub discoverable: String,
+    #[serde(deserialize_with = "or_empty")]
+    pub creation_date: String,
+}
+
+impl Passkey {
+    /// Whether it has every value that `rbw` needs to save it.
+    pub(crate) fn complete(&self) -> bool {
+        !self.private_key.is_empty()
+            && [
+                &self.credential_id,
+                &self.key_type,
+                &self.key_algorithm,
+                &self.key_curve,
+                &self.rp_id,
+                &self.counter,
+                &self.discoverable,
+                &self.creation_date,
+            ]
+            .into_iter()
+            .all(|value| !value.is_empty())
+    }
+}
+
+// A value `rbw` couldn't decrypt is null.
+fn or_empty<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

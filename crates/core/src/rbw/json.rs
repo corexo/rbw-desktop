@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
     Card, CustomField, FieldValue, Folder, FolderId, Identity, Item, ItemContent, ItemData, ItemId,
-    ItemKind, ItemSummary, Login, Revision, Secret, Server, SshKey, SshKeySummary, UriMatch,
-    VerificationCode, Website, ssh,
+    ItemKind, ItemSummary, Login, Passkey, Revision, Secret, Server, SshKey, SshKeySummary,
+    UriMatch, VerificationCode, Website, ssh,
 };
 
 const LOGIN: u8 = 1;
@@ -73,6 +73,9 @@ struct LoginJson {
     // rbw's: whether the login has a code, in a list without secrets
     #[serde(default, skip_serializing)]
     has_totp: bool,
+    // left out of an edit, they stay as they are
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fido2_credentials: Option<Vec<Passkey>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -201,9 +204,11 @@ impl ItemJson {
     pub fn summary(self) -> Option<ItemSummary> {
         let kind = kind(self.ty)?;
         let modified = self.revision_date.as_deref().and_then(parse_time);
+        let mut passkeys = vec![];
         let (subtitle, websites, has_code) = match kind {
             ItemKind::Login => {
                 let login = self.login.unwrap_or_default();
+                passkeys = login.fido2_credentials.unwrap_or_default();
                 (
                     login.username,
                     login.uris.into_iter().filter_map(|uri| uri.uri).collect(),
@@ -248,6 +253,7 @@ impl ItemJson {
             editable: self.edit,
             reprompt: self.reprompt != 0,
             modified,
+            passkeys,
         })
     }
 
@@ -281,6 +287,10 @@ impl ItemJson {
                             })
                         })
                         .collect(),
+                    // one that can't be sent back must not be lost in an edit
+                    passkeys: login
+                        .fido2_credentials
+                        .filter(|passkeys| passkeys.iter().all(Passkey::complete)),
                 })
             }
             ItemKind::SecureNote => ItemContent::SecureNote,
@@ -396,6 +406,7 @@ impl ItemJson {
                         })
                         .collect(),
                     has_totp: false,
+                    fido2_credentials: login.passkeys.clone(),
                 });
             }
             ItemContent::SecureNote => {}
@@ -618,6 +629,25 @@ pub fn parse_time(text: &str) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).ok()?))
 }
 
+/// A time as Bitwarden writes it, in UTC: `2026-11-24T09:41:07.000Z`.
+pub fn format_time(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    // Howard Hinnant's civil_from_days
+    let z = seconds / 86_400 + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000Z")
+}
+
 // Exactly two digits, as RFC 3339 writes the parts of a time.
 fn two_digits(text: &str) -> Option<i64> {
     (text.len() == 2 && text.bytes().all(|byte| byte.is_ascii_digit()))
@@ -644,7 +674,8 @@ mod tests {
             r#"[
             {"object":"item","id":"a","organizationId":null,"folderId":"f","type":1,"reprompt":0,
              "name":"GitHub","favorite":true,"edit":true,"revisionDate":"x","deletedDate":null,
-             "login":{"username":"octo","uris":[{"match":null,"uri":"https://github.com"}],"hasTotp":true}},
+             "login":{"username":"octo","uris":[{"match":null,"uri":"https://github.com"}],"hasTotp":true,
+              "fido2Credentials":[{"credentialId":"c","rpId":"github.com","userName":null}]}},
             {"id":"b","organizationId":"o","type":3,"name":"Visa","favorite":false,"edit":false,
              "reprompt":1,"revisionDate":"2026-11-24T09:41:07.123Z","card":{"brand":"Visa"}},
             {"id":"c","type":4,"name":"Me","identity":{"title":null,"firstName":"Alex","middleName":null,"lastName":"Martin"}},
@@ -659,6 +690,8 @@ mod tests {
         assert_eq!(login.subtitle.as_deref(), Some("octo"));
         assert_eq!(login.websites, ["https://github.com"]);
         assert_eq!(login.folder, Some(FolderId("f".into())));
+        assert_eq!(login.passkeys[0].rp_id, "github.com");
+        assert!(login.passkeys[0].private_key.is_empty());
         assert!(login.has_code && login.favorite && login.editable);
         assert_eq!(summaries[1].subtitle.as_deref(), Some("Visa"));
         assert_eq!(summaries[1].organization.as_deref(), Some("o"));
@@ -717,6 +750,19 @@ mod tests {
                 uri: "https://github.com".into(),
                 matching: Some(UriMatch::Host),
             }],
+            passkeys: Some(vec![Passkey {
+                credential_id: "00112233-4455-6677-8899-aabbccddeeff".into(),
+                key_type: "public-key".into(),
+                key_algorithm: "ECDSA".into(),
+                key_curve: "P-256".into(),
+                private_key: "private".into(),
+                rp_id: "github.com".into(),
+                user_name: Some("octo".into()),
+                counter: "0".into(),
+                discoverable: "true".into(),
+                creation_date: "2026-11-24T09:41:07.000Z".into(),
+                ..Passkey::default()
+            }]),
         });
         data.fields = vec![
             CustomField {
@@ -748,6 +794,22 @@ mod tests {
         let item = back.item().unwrap();
         assert_eq!(item.id, ItemId("a".into()));
         assert_eq!(item.data, data);
+
+        // a passkey rbw couldn't read is left as it is, not sent back broken
+        let broken = String::from_utf8(json.to_vec())
+            .unwrap()
+            .replace(r#""keyValue":"private""#, r#""keyValue":null"#);
+        let broken: ItemJson = serde_json::from_str(&broken).unwrap();
+        let ItemContent::Login(login) = broken.item().unwrap().data.content else {
+            panic!("not a login");
+        };
+        assert_eq!(login.passkeys, None);
+        let json = to_stdin(&ItemJson::from_data(&ItemData {
+            content: ItemContent::Login(login),
+            ..data.clone()
+        }))
+        .unwrap();
+        assert!(!std::str::from_utf8(&json).unwrap().contains("fido2"));
 
         // an edit sends back the revision the item was read at
         data.revision = Some(Revision("2026-11-24T10:00:00.123456Z".into()));
@@ -841,6 +903,14 @@ mod tests {
         );
         assert_eq!(parse_time("2026-11-24 09:41:07"), None);
         assert_eq!(parse_time("2026-13-24T09:41:07Z"), None);
+        for seconds in [0, 951_782_400, 951_868_799, 1_795_513_267, 4_102_444_800] {
+            let time = UNIX_EPOCH + Duration::from_secs(seconds);
+            assert_eq!(parse_time(&format_time(time)), Some(time));
+        }
+        assert_eq!(
+            format_time(UNIX_EPOCH + Duration::from_secs(1_795_513_267)),
+            "2026-11-24T09:41:07.000Z"
+        );
         // the same moment at other offsets
         let moment = parse_time("2026-11-24T09:41:07Z");
         assert_eq!(parse_time("2026-11-24T10:41:07+01:00"), moment);

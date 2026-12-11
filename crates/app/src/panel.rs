@@ -1705,6 +1705,7 @@ mod tests {
             reprompt: false,
             editable: true,
             modified: None,
+            passkeys: vec![],
         };
         let login = item(ItemKind::Login, Some("alex"), true);
         assert_eq!(

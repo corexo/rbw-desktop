@@ -39,11 +39,11 @@ pub use generator::{CharacterClasses, Characters, GeneratorOptions, Strength};
 pub use icon::{IconFormat, WebsiteIcon, host_from_uri};
 pub use item::{
     Card, CustomField, FieldValue, Folder, FolderId, Identity, Item, ItemContent, ItemData, ItemId,
-    ItemKind, ItemSummary, Login, Revision, SshKey, UriMatch, VerificationCode, Website,
+    ItemKind, ItemSummary, Login, Passkey, Revision, SshKey, UriMatch, VerificationCode, Website,
 };
 /// Minimum rbw-ng release supported by the Unix backend.
 pub const REQUIRED_RBW: &str = "1.19.0";
-pub use rbw::{RBW_ENV, RbwBackend, session_dir};
+pub use rbw::{RBW_ENV, RbwBackend, format_time, session_dir};
 pub use secret::Secret;
 pub use settings::{Preferences, SortOrder, WindowPlace};
 pub use ssh::{SshAgentStatus, SshKeySummary, SshService, SshUses};
@@ -211,6 +211,7 @@ pub trait Backend: Send + Sync {
             reprompt: false,
             editable: false,
             modified: None,
+            passkeys: vec![],
         };
         self.cached_website_icon(account, &item)
     }
