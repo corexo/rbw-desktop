@@ -112,7 +112,7 @@ impl PinStore {
     pub fn open(&self, pin: &Secret) -> Result<PinKey> {
         let _changing = self.changing();
         let mut file = self.read().ok_or(Error::NoPin)?;
-        let Some(device) = device::read(&self.device) else {
+        let Some(device) = device::read(&self.device)? else {
             // made on another computer, or its secret is gone
             self.remove_files()?;
             return Err(Error::NoPin);
@@ -288,8 +288,13 @@ mod device {
         file.sync_all()
     }
 
-    pub fn read(path: &Path) -> Option<Zeroizing<Vec<u8>>> {
-        unprotect(&std::fs::read(path).ok()?)
+    /// The secret, or none where it is gone; the keychain refusing it
+    /// now is an error, which keeps the PIN.
+    pub fn read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        match std::fs::read(path) {
+            Ok(stored) => unprotect(&stored),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Removes the secret kept in `path`, wherever it is.
@@ -308,8 +313,9 @@ mod device {
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
-    fn unprotect(stored: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        (stored.len() == 32).then(|| Zeroizing::new(stored.to_vec()))
+    #[allow(clippy::unnecessary_wraps)]
+    fn unprotect(stored: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        Ok((stored.len() == 32).then(|| Zeroizing::new(stored.to_vec())))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -330,12 +336,19 @@ mod device {
     }
 
     #[cfg(target_os = "macos")]
-    fn unprotect(stored: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        let name = std::str::from_utf8(stored).ok()?;
-        security_framework::passwords::get_generic_password(SERVICE, name)
-            .ok()
-            .filter(|secret| secret.len() == 32)
-            .map(Zeroizing::new)
+    fn unprotect(stored: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        // errSecItemNotFound
+        const NOT_FOUND: i32 = -25300;
+        let Ok(name) = std::str::from_utf8(stored) else {
+            return Ok(None);
+        };
+        match security_framework::passwords::get_generic_password(SERVICE, name) {
+            Ok(secret) => Ok((secret.len() == 32).then(|| Zeroizing::new(secret))),
+            Err(error) if error.code() == NOT_FOUND => Ok(None),
+            Err(error) => Err(Error::Other(format!(
+                "the keychain can't give the PIN's secret: {error}"
+            ))),
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -351,9 +364,11 @@ mod device {
         dpapi(secret, true).ok_or_else(|| Error::Other("Windows can't protect the PIN".into()))
     }
 
+    // another account's or computer's, which can never open
     #[cfg(windows)]
-    fn unprotect(stored: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        dpapi(stored, false).map(Zeroizing::new)
+    #[allow(clippy::unnecessary_wraps)]
+    fn unprotect(stored: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        Ok(dpapi(stored, false).map(Zeroizing::new))
     }
 
     #[cfg(windows)]
@@ -450,6 +465,7 @@ mod tests {
         assert_eq!(store.open(&Secret::new("000000")).err(), Some(Error::NoPin));
         assert!(!store.is_set());
         assert_eq!(store.open(&Secret::new("123456")).err(), Some(Error::NoPin));
+        store.remove().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -468,6 +484,7 @@ mod tests {
             }
         });
         assert_eq!(store.accounts().len(), 8);
+        store.remove().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -481,6 +498,7 @@ mod tests {
         file.accounts.insert("work".into(), moved);
         store.write(&file).unwrap();
         assert!(store.unseal(&key, "work").is_none());
+        store.remove().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -488,9 +506,10 @@ mod tests {
     fn without_this_computers_secret_the_pin_goes() {
         let (store, dir) = store();
         store.set(&Secret::new("123456")).unwrap();
-        std::fs::remove_file(&store.device).unwrap();
+        device::remove(&store.device);
         assert_eq!(store.open(&Secret::new("123456")).err(), Some(Error::NoPin));
         assert!(!store.is_set());
+        store.remove().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

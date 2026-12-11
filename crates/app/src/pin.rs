@@ -3,6 +3,7 @@
 //! until the app quits, so that an account unlocked with its password joins
 //! it then. Accounts the PIN unlocks lock keeping their session.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::{App, Global, Task};
@@ -17,6 +18,10 @@ struct Pin {
     key: Option<Arc<PinKey>>,
     /// The profiles the PIN unlocks, as last read.
     covered: Vec<String>,
+    /// Accounts joining, whose session a lock keeps meanwhile.
+    joining: HashSet<AccountId>,
+    /// Counts removals, after which a key still on its way is dropped.
+    generation: u64,
 }
 
 impl Global for Pin {}
@@ -38,8 +43,8 @@ pub fn use_store(store: PinStore, cx: &mut App) {
     let covered = store.accounts();
     cx.set_global(Pin {
         store: Some(Arc::new(store)),
-        key: None,
         covered,
+        ..Pin::default()
     });
 }
 
@@ -98,19 +103,30 @@ pub fn set(secret: Secret, cx: &mut App) -> Task<Result<()>> {
     let call = backend::call(cx, move |backend| {
         let key = store.set(&secret)?;
         // one that can't join is unlocked with its password, as before
+        let mut failed = None;
+        let mut joined = false;
         for account in &unlocked {
-            if let Err(error) = seal(backend, &store, &key, account) {
-                log::warn!("the PIN can't unlock the account: {error}");
+            match seal(backend, &store, &key, account) {
+                Ok(()) => joined = true,
+                Err(error) => {
+                    log::warn!("the PIN can't unlock the account: {error}");
+                    failed = failed.or(Some(error));
+                }
             }
+        }
+        // a PIN for no account at all is no use: as with an rbw too old
+        if let (false, Some(error)) = (joined, failed) {
+            store.remove()?;
+            return Err(error);
         }
         Ok((key, ()))
     });
     finish(call, cx)
 }
 
-/// Unlocks every account the PIN unlocks, and says which failed and how.
-/// Fails with the first error when none unlocks, and with
-/// [`Error::WrongPin`] or [`Error::NoPin`] as [`PinStore::open`] does.
+/// Unlocks every account the PIN unlocks, and says which failed and how;
+/// one that dropped out, as its password changed, no longer counts. Fails
+/// with [`Error::WrongPin`] or [`Error::NoPin`] as [`PinStore::open`] does.
 pub fn unlock(secret: Secret, cx: &mut App) -> Task<Result<Vec<(AccountId, Error)>>> {
     let Some(store) = pin(cx).store.clone() else {
         return Task::ready(Err(Error::NoPin));
@@ -118,7 +134,6 @@ pub fn unlock(secret: Secret, cx: &mut App) -> Task<Result<Vec<(AccountId, Error
     let call = backend::call(cx, move |backend| {
         let key = store.open(&secret)?;
         let mut failed = vec![];
-        let mut unlocked = false;
         for profile in store.accounts() {
             let account = AccountId::new(profile.clone());
             let result = match store.unseal(&key, &profile) {
@@ -126,7 +141,7 @@ pub fn unlock(secret: Secret, cx: &mut App) -> Task<Result<Vec<(AccountId, Error
                 None => Err(Error::SessionInvalid),
             };
             match result {
-                Ok(()) => unlocked = true,
+                Ok(()) => {}
                 // the password changed, or the account went
                 Err(Error::SessionInvalid | Error::NotSignedIn | Error::AccountNotFound) => {
                     store.forget(&profile)?;
@@ -134,14 +149,9 @@ pub fn unlock(secret: Secret, cx: &mut App) -> Task<Result<Vec<(AccountId, Error
                 Err(error) => failed.push((account, error)),
             }
         }
-        if unlocked {
-            Ok((key, failed))
-        } else {
-            Err(failed
-                .into_iter()
-                .next()
-                .map_or(Error::NoPin, |(_, error)| error))
-        }
+        // the right PIN: its key stays for accounts unlocked with their
+        // password, even if none unlocked now
+        Ok((key, failed))
     });
     let task = finish(call, cx);
     cx.spawn(async move |cx| {
@@ -154,17 +164,22 @@ pub fn unlock(secret: Secret, cx: &mut App) -> Task<Result<Vec<(AccountId, Error
 /// Has the PIN unlock an account just unlocked with its password, once
 /// the PIN was set or entered while the app runs.
 pub fn join(account: &AccountId, cx: &mut App) {
-    let pin = pin(cx);
-    let (Some(store), Some(key)) = (pin.store.clone(), pin.key.clone()) else {
+    let state = pin(cx);
+    let (Some(store), Some(key)) = (state.store.clone(), state.key.clone()) else {
         return;
     };
+    state.joining.insert(account.clone());
+    let joining = account.clone();
+    let call = backend::call(cx, move |backend| seal(backend, &store, &key, &joining));
     let account = account.clone();
-    let call = backend::call(cx, move |backend| seal(backend, &store, &key, &account));
     cx.spawn(async move |cx| {
         if let Err(error) = call.await {
             log::warn!("the PIN can't unlock the account: {error}");
         }
-        cx.update(reread);
+        cx.update(|cx| {
+            pin(cx).joining.remove(&account);
+            reread(cx);
+        });
     })
     .detach();
 }
@@ -174,7 +189,10 @@ pub fn lock(
     account: AccountId,
     cx: &App,
 ) -> impl FnOnce(&dyn Backend) -> Result<()> + Send + use<> {
-    let keep = covers(&account, cx);
+    let keep = covers(&account, cx)
+        || cx
+            .try_global::<Pin>()
+            .is_some_and(|pin| pin.joining.contains(&account));
     move |backend| {
         // an rbw without --keep-session still locks
         if keep && backend.lock_keeping_session(&account).is_ok() {
@@ -198,6 +216,7 @@ pub fn forget(account: &AccountId, cx: &mut App) {
 pub fn remove(cx: &mut App) -> Result<()> {
     let pin = pin(cx);
     pin.key = None;
+    pin.generation += 1;
     let removed = pin.store.as_ref().map_or(Ok(()), |store| store.remove());
     reread(cx);
     removed
@@ -210,11 +229,15 @@ fn seal(backend: &dyn Backend, store: &PinStore, key: &PinKey, account: &Account
 
 /// Keeps the key once `call` gives it.
 fn finish<T: 'static>(call: Task<Result<(PinKey, T)>>, cx: &mut App) -> Task<Result<T>> {
+    let generation = pin(cx).generation;
     cx.spawn(async move |cx| {
         let result = call.await;
         cx.update(|cx| {
             let result = result.map(|(opened, done)| {
-                pin(cx).key = Some(Arc::new(opened));
+                // not a key of a PIN removed meanwhile
+                if pin(cx).generation == generation {
+                    pin(cx).key = Some(Arc::new(opened));
+                }
                 done
             });
             // too many wrong ones removed it
