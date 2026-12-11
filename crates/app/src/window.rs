@@ -527,6 +527,15 @@ impl MainWindow {
 
     /// Shows this account, in whatever state it is.
     pub fn show_account(&mut self, id: AccountId, window: &mut Window, cx: &mut Context<Self>) {
+        // An item being edited in another account stays until it is saved
+        // or dropped.
+        if let Screen::Vault(view) = &self.screen
+            && view.read(cx).editing()
+            && view.read(cx).account() != &id
+        {
+            alerts::toast("Save or cancel the item you’re editing first.", window, cx);
+            return;
+        }
         if let Screen::Vault(view) = &self.screen
             && view.read(cx).account() == &id
         {
@@ -539,20 +548,15 @@ impl MainWindow {
         accounts::refresh(cx);
     }
 
-    /// The keys of an account: not while adding one or editing an item,
-    /// which would lose what was typed.
+    /// The keys of an account: not while adding one, which would lose what
+    /// was typed.
     fn show_account_action(
         &mut self,
         action: &ShowAccount,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let busy = match &self.screen {
-            Screen::Adding(_) => true,
-            Screen::Vault(vault) => vault.read(cx).editing(),
-            _ => false,
-        };
-        if busy {
+        if matches!(self.screen, Screen::Adding(_)) {
             return;
         }
         if let Some(account) = self.account_list(cx).get(action.0) {
@@ -571,6 +575,13 @@ impl MainWindow {
     ) {
         self.reveal = Some((account.clone(), item));
         self.show_account(account.clone(), window, cx);
+        // An edit in another account kept this one from showing.
+        if let Screen::Vault(vault) = &self.screen
+            && vault.read(cx).account() != &account
+        {
+            self.reveal = None;
+            return;
+        }
         if let Screen::Vault(vault) = &self.screen
             && vault.read(cx).account() == &account
             && let Some((_, item)) = self.reveal.take()
@@ -597,10 +608,22 @@ impl MainWindow {
     /// vault that locks or signs out goes at once, with what it showed
     /// and any editor open in it.
     fn show(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
-        let closes_vault = matches!(
-            screen,
-            Screen::Lock(_) | Screen::SignIn(_) | Screen::Unavailable(_)
-        );
+        // Nor does a vault whose account locked while another took its place.
+        let closed = match &self.screen {
+            Screen::Vault(vault) => {
+                let shown = vault.read(cx).account();
+                !self
+                    .account_list(cx)
+                    .iter()
+                    .any(|account| account.id == *shown && account.state == LockState::Unlocked)
+            }
+            _ => false,
+        };
+        let closes_vault = closed
+            || matches!(
+                screen,
+                Screen::Lock(_) | Screen::SignIn(_) | Screen::Unavailable(_)
+            );
         let old = std::mem::replace(&mut self.screen, screen);
         self.leaving = match old {
             Screen::Vault(_) if closes_vault => None,
@@ -909,10 +932,22 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(shown(cx), ids[0]);
-        // Locked, it goes all the same.
+        // As the panel's Open Vault and Open in Vault do.
+        let item = fake.items(&ids[1]).unwrap()[0].id.clone();
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.show_account(ids[1].clone(), window, cx);
+                main.open_item(ids[1].clone(), item, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(cx), ids[0]);
+        assert!(cx.update(|_, cx| main.read(cx).reveal.is_none()));
+        // Locked, it goes all the same, and at once.
         fake.lock(&ids[0]).unwrap();
         cx.update(|_, cx| accounts::refresh(cx));
         cx.run_until_parked();
         assert_eq!(shown(cx), ids[1]);
+        assert!(cx.update(|_, cx| main.read(cx).leaving.is_none()));
     }
 }

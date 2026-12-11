@@ -390,6 +390,10 @@ fn switcher_label(account: &Account, accounts: &[Account]) -> String {
             .filter(|other| other.id != account.id)
             .map(name)
     };
+    // The same email on another server: the server says which.
+    if others().any(|other| other == full) {
+        return format!("{full} · {}", server_name(&account.server));
+    }
     let Some((local, domain)) = full.split_once('@').filter(|(local, _)| !local.is_empty()) else {
         return full;
     };
@@ -426,9 +430,16 @@ pub fn switcher(
                 LockState::SignedOut => Some(IconName::Identity),
             };
             let selected = shown == Some(&account.id);
-            let tip = format!("{full}, {}", state(account));
-            let keys = KEYS.get(index).copied();
             let label = switcher_label(account, accounts);
+            // The tip names the account in full: its server too where
+            // another has its email.
+            let named = if label.contains(" · ") {
+                &label
+            } else {
+                &full
+            };
+            let tip = format!("{named}, {}", state(account));
+            let keys = KEYS.get(index).copied();
             let button = account_button(id, &full, label, closed, selected, compact, cx)
                 .accessibility_label(tip.clone())
                 .with_tooltip(tip, keys, cx);
@@ -587,7 +598,10 @@ mod tests {
             with_email("b", "alex@work.example"),
             with_email("c", "sam@work.example"),
             with_email("d", "kim@one.example"),
-            with_email("e", "kim@one.example"),
+            Account {
+                server: Server::BitwardenEu,
+                ..with_email("e", "kim@one.example")
+            },
         ];
         let labels: Vec<_> = accounts
             .iter()
@@ -600,8 +614,8 @@ mod tests {
                 // The domain is another account's too.
                 "alex@work.example",
                 "sam",
-                "kim@one.example",
-                "kim@one.example",
+                "kim@one.example · bitwarden.com",
+                "kim@one.example · bitwarden.eu",
             ]
         );
     }

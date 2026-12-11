@@ -5,8 +5,9 @@
 
 use gpui::base::input::{InputEvent, InputState};
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    ParentElement as _, Render, Styled as _, Task, Window, div, px,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 use rbw_desktop_core::{Account, AccountId, Error, LockState, Secret};
 use rbw_desktop_ui::{
@@ -360,7 +361,10 @@ impl Render for LockScreen {
         );
         let switcher = (!switcher.is_empty()).then(|| {
             div()
+                .id("lock-accounts")
                 .mt(px(14.))
+                .max_h(px(110.))
+                .overflow_y_scroll()
                 .flex()
                 .flex_wrap()
                 .justify_center()
