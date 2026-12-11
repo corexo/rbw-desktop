@@ -344,6 +344,54 @@ impl RenderOnce for NavRow {
     }
 }
 
+/// A button that switches to an account: its badge, its name, and what
+/// keeps it closed, if anything does. A row of the sidebar, or `compact`
+/// as wide as its name, to sit beside others.
+pub fn account_button(
+    id: impl Into<ElementId>,
+    name: &str,
+    label: impl Into<SharedString>,
+    closed: Option<IconName>,
+    selected: bool,
+    compact: bool,
+    cx: &App,
+) -> BaseButton {
+    let theme = cx.theme();
+    let (colors, metrics) = (&theme.colors, theme.metrics);
+    let (hover, dim) = (colors.hover, colors.text_secondary);
+    BaseButton::new(id)
+        .selected(selected)
+        .focus_visible(row_ring(colors.focus_ring))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_start()
+        .gap(px(8.))
+        .h(metrics.nav_row_height)
+        .px(px(5.))
+        .rounded(metrics.nav_row_radius)
+        .map(|b| {
+            if compact {
+                b.max_w(px(134.))
+            } else {
+                b.w_full()
+            }
+        })
+        .hover(move |s| s.bg(hover))
+        .when(selected, |b| {
+            b.bg(colors.fill).font_weight(FontWeight::SEMIBOLD)
+        })
+        .child(avatar(name, cx))
+        .child(
+            div()
+                .when(!compact, |d| d.flex_1())
+                .min_w_0()
+                .truncate()
+                .child(label.into()),
+        )
+        .children(closed.map(|closed| icon(closed).size(px(13.)).text_color(dim)))
+}
+
 /// A heading over a group of sidebar rows or popover rows.
 pub fn section_label(label: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     let theme = cx.theme();

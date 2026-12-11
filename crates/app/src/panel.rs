@@ -29,7 +29,7 @@ use rbw_desktop_ui::{
 };
 
 use crate::CloseWindow;
-use crate::accounts::{self, Accounts};
+use crate::accounts::{self, Accounts, ShowAccount};
 use crate::backend::{self, Load};
 use crate::clipboard;
 use crate::copied::CopiedSlot;
@@ -869,6 +869,27 @@ impl QuickPanel {
         );
     }
 
+    /// Shows another account, here and in the main window.
+    fn show_account(&mut self, id: AccountId, cx: &mut Context<Self>) {
+        Accounts::global(cx).update(cx, |accounts, cx| {
+            accounts.choose(Some(id), cx);
+            // The main window follows the next answer.
+            accounts.refresh(cx);
+        });
+    }
+
+    fn show_account_action(
+        &mut self,
+        action: &ShowAccount,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let account = Accounts::global(cx).read(cx).list().get(action.0).cloned();
+        if let Some(account) = account {
+            self.show_account(account.id, cx);
+        }
+    }
+
     fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab == tab {
             return;
@@ -899,6 +920,22 @@ impl QuickPanel {
             Some(LockState::Locked) => self.render_locked(cx),
             Some(LockState::SignedOut) | None => self.render_signed_out(cx),
         };
+        let view = cx.entity().downgrade();
+        let all = Accounts::global(cx).read(cx).list().to_vec();
+        let shown = account.as_ref().map(|account| &account.id);
+        let switcher = accounts::switcher(&all, shown, true, cx, move |id, _, cx| {
+            view.update(cx, |this, cx| this.show_account(id.clone(), cx))
+                .ok();
+        });
+        let switcher = (!switcher.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .pb(px(8.))
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(switcher)
+        });
         div()
             .key_context(PASSWORDS)
             .on_action(cx.listener(Self::select_next))
@@ -910,6 +947,7 @@ impl QuickPanel {
             .min_h_0()
             .flex()
             .flex_col()
+            .children(switcher)
             .child(body)
             .into_any_element()
     }
@@ -1637,6 +1675,7 @@ impl Render for QuickPanel {
             })
             .on_action(cx.listener(Self::close_action))
             .on_action(cx.listener(Self::lock))
+            .on_action(cx.listener(Self::show_account_action))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .relative()
             .size_full()

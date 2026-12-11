@@ -347,6 +347,27 @@ impl Render for LockScreen {
                 .on_click(cx.listener(|this, _, window, cx| this.unlock_with_touch_id(window, cx)))
         });
 
+        let view = cx.entity().downgrade();
+        let switcher = accounts::switcher(
+            &self.accounts,
+            Some(&self.account.id),
+            true,
+            cx,
+            move |id, _, cx| {
+                view.update(cx, |_, cx| cx.emit(Request::Show(id.clone())))
+                    .ok();
+            },
+        );
+        let switcher = (!switcher.is_empty()).then(|| {
+            div()
+                .mt(px(14.))
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap(px(6.))
+                .children(switcher)
+        });
+
         let content = div()
             .flex()
             .flex_col()
@@ -373,7 +394,8 @@ impl Render for LockScreen {
                     .text_center()
                     .children(self.problem.map(|problem| field_error(problem, cx))),
             )
-            .children(touch_id);
+            .children(touch_id)
+            .children(switcher);
         chrome::plain_screen("lock", content, window, cx)
     }
 }

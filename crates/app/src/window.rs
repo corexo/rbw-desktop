@@ -21,7 +21,7 @@ use rbw_desktop_ui::{
 };
 
 use crate::CloseWindow;
-use crate::accounts::{self, Accounts, Refreshed, Request};
+use crate::accounts::{self, Accounts, Refreshed, Request, ShowAccount};
 use crate::alerts::{self, Alerts};
 use crate::backend;
 use crate::command_line::OtherRbwNotice;
@@ -385,6 +385,21 @@ impl MainWindow {
             sign_in.update(cx, |sign_in, cx| sign_in.set_accounts(accounts, cx));
             return;
         }
+        // The panel may have switched to another account: what is being
+        // edited here stays until it is saved or dropped, unless its
+        // account closed.
+        if let Screen::Vault(vault) = &self.screen
+            && vault.read(cx).editing()
+        {
+            let accounts = self.account_list(cx);
+            let edited = accounts.iter().find(|account| {
+                account.id == *vault.read(cx).account() && account.state == LockState::Unlocked
+            });
+            if let Some(account) = edited.cloned() {
+                vault.update(cx, |vault, cx| vault.set_account(account, accounts, cx));
+                return;
+            }
+        }
         self.show_current(window, cx);
     }
 
@@ -522,6 +537,27 @@ impl MainWindow {
             self.show_current(window, cx);
         }
         accounts::refresh(cx);
+    }
+
+    /// The keys of an account: not while adding one or editing an item,
+    /// which would lose what was typed.
+    fn show_account_action(
+        &mut self,
+        action: &ShowAccount,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let busy = match &self.screen {
+            Screen::Adding(_) => true,
+            Screen::Vault(vault) => vault.read(cx).editing(),
+            _ => false,
+        };
+        if busy {
+            return;
+        }
+        if let Some(account) = self.account_list(cx).get(action.0) {
+            self.show_account(account.id.clone(), window, cx);
+        }
     }
 
     /// Shows an item of an account, such as one the menu bar panel can't
@@ -699,6 +735,7 @@ impl Render for MainWindow {
                 |d| d.track_focus(&self.focus),
             )
             .on_action(cx.listener(Self::add_account_action))
+            .on_action(cx.listener(Self::show_account_action))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .relative()
             .size_full()
@@ -803,5 +840,79 @@ mod tests {
             };
             assert_eq!(login.username, "second-owner");
         });
+    }
+
+    #[test]
+    fn the_keys_of_an_account_switch_but_never_drop_an_edit() {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        for account in fake.accounts().unwrap() {
+            fake.unlock_now(&account.id);
+        }
+        let ids: Vec<_> = fake.accounts().unwrap().into_iter().map(|a| a.id).collect();
+        let mut test = gpui::TestAppContext::single();
+        test.update(|cx| {
+            rbw_desktop_ui::init(cx);
+            crate::backend::init(fake.clone(), cx);
+            crate::clipboard::init(cx);
+            crate::icons::init(cx);
+            crate::preferences::init(cx);
+            crate::vault_cache::init(cx);
+            crate::accounts::init(cx);
+            crate::vault::init(cx);
+        });
+        let mut main = None;
+        let (_root, cx) = test.add_window_view(|window, cx| {
+            let view = cx.new(|cx| MainWindow::new(None, window, cx));
+            main = Some(view.clone());
+            gpui::base::Root::new(view, window, cx)
+        });
+        let main = main.unwrap();
+        cx.run_until_parked();
+        let press = |cx: &mut gpui::VisualTestContext, index| {
+            cx.update(|window, cx| {
+                main.update(cx, |main, cx| {
+                    main.show_account_action(&ShowAccount(index), window, cx)
+                })
+            });
+            cx.run_until_parked();
+        };
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| match &main.read(cx).screen {
+                Screen::Vault(vault) => vault.read(cx).account().clone(),
+                _ => panic!("expected a vault"),
+            })
+        };
+        press(cx, 1);
+        assert_eq!(shown(cx), ids[1]);
+        press(cx, 0);
+        assert_eq!(shown(cx), ids[0]);
+        // No ninth account.
+        press(cx, 8);
+        assert_eq!(shown(cx), ids[0]);
+
+        cx.update(|window, cx| {
+            let Screen::Vault(vault) = &main.read(cx).screen else {
+                panic!("expected a vault")
+            };
+            vault
+                .clone()
+                .update(cx, |vault, cx| vault.start_new_item(window, cx));
+        });
+        press(cx, 1);
+        assert_eq!(shown(cx), ids[0]);
+        // As the panel switches.
+        cx.update(|_, cx| {
+            Accounts::global(cx).update(cx, |accounts, cx| {
+                accounts.choose(Some(ids[1].clone()), cx);
+                accounts.refresh(cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(cx), ids[0]);
+        // Locked, it goes all the same.
+        fake.lock(&ids[0]).unwrap();
+        cx.update(|_, cx| accounts::refresh(cx));
+        cx.run_until_parked();
+        assert_eq!(shown(cx), ids[1]);
     }
 }

@@ -48,8 +48,10 @@ find a password, copy it and save a new one without reading anything.
 * Adding an account: choose bitwarden.com, bitwarden.eu or a self-hosted
   server, then email, master password, and a two-step or new-device code
   when the server asks for one.
-* Several accounts side by side, each locked or unlocked on its own. Switch
-  from the bottom of the sidebar. Sign out removes the account from this
+* Several accounts side by side, each locked or unlocked on its own. With
+  more than one, all are in view at the top of the sidebar, on the lock
+  screen and in the menu bar panel, with a lock on those that are locked;
+  a click or Ctrl+1 to Ctrl+9 (⌘ on a Mac) switches. Sign out removes the account from this
   computer.
 
 ### Locking

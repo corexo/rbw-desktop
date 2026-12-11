@@ -263,7 +263,7 @@ act() {
 	settings-cli | settings-cli-on | settings-other-rbw) settings_page 0 ;;
 	search) xdotool key ctrl+f type --delay 60 bank ;;
 	# The fourth row: All Items, Favorites, the Types heading, Logins.
-	logins) click $((sidebar / 2)) $((sidebar_top + nav * 2 + 30 + nav / 2)) ;;
+	logins) click $((sidebar / 2)) $((sidebar_top + nav * 5 + 110 + nav / 2)) ;;
 	select) xdotool key Down Down ;;
 	# The first field: under the toolbar, the 56-point header and its gap.
 	copied) click $((sidebar + list + 100)) $((toolbar + 2 + 56 + 4 + 10 + 20)) ;;
