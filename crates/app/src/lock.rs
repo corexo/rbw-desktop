@@ -1,12 +1,12 @@
-//! The lock screen: who the account is, its master password, Touch ID where
-//! it can unlock, and the other accounts. Where Touch ID can unlock, the
+//! The lock screen: who the account is, its master password or the PIN
+//! that unlocks it, Touch ID where it can unlock, and the other accounts. Where Touch ID can unlock, the
 //! screen asks for it by itself when it shows in the window in use
 //! ([`AutoUnlock`]), and its button is the main one.
 
 use gpui::base::input::{InputEvent, InputState};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 use rbw_desktop_core::{Account, AccountId, Error, LockState, Secret};
@@ -17,12 +17,14 @@ use rbw_desktop_ui::{
 
 use crate::accounts::{self, AccountMenu, Request};
 use crate::backend;
+use crate::pin;
 use crate::touch_id::AutoUnlock;
 
 /// An unlock under way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unlocking {
     Password,
+    Pin,
     TouchId,
 }
 
@@ -30,7 +32,10 @@ pub struct LockScreen {
     account: Account,
     accounts: Vec<Account>,
     password: Entity<InputState>,
-    problem: Option<&'static str>,
+    pin: Entity<InputState>,
+    /// Whether the PIN field shows, where the PIN unlocks the account.
+    use_pin: bool,
+    problem: Option<SharedString>,
     /// Counts wrong passwords, each of which shakes the field.
     wrong: usize,
     busy: Option<Unlocking>,
@@ -63,21 +68,25 @@ impl LockScreen {
                 .masked(true)
                 .placeholder("Master password")
         });
-        cx.subscribe_in(
-            &password,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.submit(window, cx),
-                InputEvent::Change => {
-                    if this.problem.take().is_some() {
-                        cx.notify();
+        let pin = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("PIN"));
+        for input in [&password, &pin] {
+            cx.subscribe_in(
+                input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                    InputEvent::Change => {
+                        if this.problem.take().is_some() {
+                            cx.notify();
+                        }
                     }
-                }
-                InputEvent::Focus | InputEvent::Blur => {}
-            },
-        )
-        .detach();
-        password.update(cx, |password, cx| password.focus(window, cx));
+                    InputEvent::Focus | InputEvent::Blur => {}
+                },
+            )
+            .detach();
+        }
+        let use_pin = pin::covers(&account.id, cx);
+        if use_pin { &pin } else { &password }.update(cx, |input, cx| input.focus(window, cx));
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.auto.activated();
@@ -95,6 +104,8 @@ impl LockScreen {
             account,
             accounts,
             password,
+            pin,
+            use_pin,
             problem: None,
             wrong: 0,
             busy: None,
@@ -128,10 +139,14 @@ impl LockScreen {
         // Another account's screen starts empty: what was typed was for
         // the one before.
         if account.id != self.account.id {
-            self.password
-                .update(cx, |password, cx| password.set_value("", window, cx));
+            for input in [&self.password, &self.pin] {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
             self.problem = None;
             self.password_waits = false;
+            self.use_pin = pin::covers(&account.id, cx);
+            self.active_input()
+                .update(cx, |input, cx| input.focus(window, cx));
         }
         if account != self.account || accounts != self.accounts {
             self.account = account;
@@ -142,10 +157,29 @@ impl LockScreen {
         self.start_touch_id_if_wanted(window, cx);
     }
 
-    /// Return in the field: the password typed, or Touch ID when there is
-    /// none and it can unlock.
+    fn active_input(&self) -> &Entity<InputState> {
+        if self.use_pin {
+            &self.pin
+        } else {
+            &self.password
+        }
+    }
+
+    /// Between the PIN and the master password.
+    fn switch_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.use_pin = !self.use_pin && pin::covers(&self.account.id, cx);
+        self.problem = None;
+        self.active_input()
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Return in the field: the PIN or password typed, or Touch ID when
+    /// there is none and it can unlock.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.password.read(cx).value().is_empty() && self.account.touch_id_ready {
+        if self.use_pin {
+            self.unlock_with_pin(window, cx);
+        } else if self.password.read(cx).value().is_empty() && self.account.touch_id_ready {
             self.unlock_with_touch_id(window, cx);
         } else {
             self.unlock(window, cx);
@@ -158,7 +192,7 @@ impl LockScreen {
             return;
         }
         match self.busy {
-            Some(Unlocking::Password) => return,
+            Some(Unlocking::Password | Unlocking::Pin) => return,
             // Kept, and tried if Touch ID doesn't unlock.
             Some(Unlocking::TouchId) => {
                 self.password_waits = true;
@@ -174,6 +208,33 @@ impl LockScreen {
             window,
             cx,
         );
+    }
+
+    fn unlock_with_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let secret = Secret::new(self.pin.read(cx).value().to_string());
+        if secret.is_empty() || self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(Unlocking::Pin);
+        self.problem = None;
+        cx.notify();
+        let unlocking = pin::unlock(secret, cx);
+        self.task = cx.spawn_in(window, async move |this, cx| {
+            let result = unlocking.await;
+            this.update_in(cx, |this, window, cx| {
+                // the PIN unlocked others, not this one
+                let result = result.and_then(|failed| {
+                    match failed.into_iter().find(|(id, _)| *id == this.account.id) {
+                        Some((_, error)) => Err(error),
+                        // dropped out, as its password changed
+                        None if !pin::covers(&this.account.id, cx) => Err(Error::SessionInvalid),
+                        None => Ok(()),
+                    }
+                });
+                this.answered(result, window, cx);
+            })
+            .ok();
+        });
     }
 
     fn unlock_with_touch_id(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -217,7 +278,9 @@ impl LockScreen {
         // Touch ID waits on the person, then on the server.
         self.task = match unlocking {
             Unlocking::TouchId => backend::request_network_in(window, cx, call, Self::answered),
-            Unlocking::Password => backend::request_in(window, cx, call, Self::answered),
+            Unlocking::Password | Unlocking::Pin => {
+                backend::request_in(window, cx, call, Self::answered)
+            }
         };
     }
 
@@ -230,10 +293,14 @@ impl LockScreen {
         match result {
             // The spinner keeps going until the vault replaces this screen.
             Ok(()) => {
+                if self.busy != Some(Unlocking::Pin) {
+                    pin::join(&self.account.id, cx);
+                }
                 self.unlocked = true;
                 self.password_waits = false;
-                self.password
-                    .update(cx, |password, cx| password.set_value("", window, cx));
+                for input in [&self.password, &self.pin] {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
                 crate::accounts::refresh(cx);
             }
             Err(error) => {
@@ -252,14 +319,27 @@ impl LockScreen {
     fn fail(&mut self, error: &Error, window: &mut Window, cx: &mut Context<Self>) {
         self.problem = match error {
             Error::TouchIdCanceled => None,
-            Error::TouchIdUnavailable => Some("Touch ID can't unlock now. Use your password."),
-            error => Some(backend::describe(error)),
+            Error::TouchIdUnavailable => {
+                Some("Touch ID can't unlock now. Use your password.".into())
+            }
+            Error::WrongPin { left: 1 } => Some("Incorrect PIN. One try left.".into()),
+            Error::WrongPin { left } => Some(format!("Incorrect PIN. {left} tries left.").into()),
+            Error::NoPin => Some("Too many wrong PINs. Use your master password.".into()),
+            Error::SessionInvalid => {
+                Some("The PIN no longer unlocks this account. Use your master password.".into())
+            }
+            error => Some(backend::describe(error).into()),
         };
-        if *error == Error::WrongPassword {
+        if matches!(error, Error::NoPin | Error::SessionInvalid) && self.use_pin {
+            self.use_pin = false;
+            self.password
+                .update(cx, |password, cx| password.focus(window, cx));
+        }
+        if matches!(error, Error::WrongPassword | Error::WrongPin { .. }) {
             self.wrong += 1;
-            self.password.update(cx, |password, cx| {
-                password.focus(window, cx);
-                password.select_all(window, cx);
+            self.active_input().update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
             });
         }
         // Another program may have signed the account out or unlocked it.
@@ -283,13 +363,13 @@ impl AccountMenu for LockScreen {
     }
 
     fn menu_return(&self, cx: &App) -> FocusHandle {
-        self.password.read(cx).focus_handle(cx)
+        self.active_input().read(cx).focus_handle(cx)
     }
 }
 
 impl Focusable for LockScreen {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.password.read(cx).focus_handle(cx)
+        self.active_input().read(cx).focus_handle(cx)
     }
 }
 
@@ -325,16 +405,40 @@ impl Render for LockScreen {
             ))
             .into_any_element();
 
-        let password_busy = self.busy == Some(Unlocking::Password) || self.password_waits;
-        let field = text_field("password", &self.password, "Master password").trailing(
+        let password_busy =
+            matches!(self.busy, Some(Unlocking::Password | Unlocking::Pin)) || self.password_waits;
+        let field = if self.use_pin {
+            text_field("pin", &self.pin, "PIN")
+        } else {
+            text_field("password", &self.password, "Master password")
+        }
+        .trailing(
             button("unlock")
                 .icon(IconName::ArrowRight)
                 .style(ButtonStyle::Primary)
                 .size(px(28.))
                 .busy(password_busy)
                 .accessibility_label("Unlock")
-                .on_click(cx.listener(|this, _, window, cx| this.unlock(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.use_pin {
+                        this.unlock_with_pin(window, cx);
+                    } else {
+                        this.unlock(window, cx);
+                    }
+                })),
         );
+        // The other way in, where the PIN unlocks the account.
+        let switch = pin::covers(&self.account.id, cx).then(|| {
+            button("use-pin")
+                .label(if self.use_pin {
+                    "Use Master Password"
+                } else {
+                    "Use PIN"
+                })
+                .style(ButtonStyle::Flat)
+                .size(px(24.))
+                .on_click(cx.listener(|this, _, window, cx| this.switch_input(window, cx)))
+        });
 
         // The main way in where it can unlock: filled, under the field,
         // which stays there for the password.
@@ -396,9 +500,10 @@ impl Render for LockScreen {
                     .flex()
                     .items_center()
                     .text_center()
-                    .children(self.problem.map(|problem| field_error(problem, cx))),
+                    .children(self.problem.clone().map(|problem| field_error(problem, cx))),
             )
             .children(touch_id)
+            .children(switch)
             .children(switcher);
         chrome::plain_screen("lock", content, window, cx)
     }

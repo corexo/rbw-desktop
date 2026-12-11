@@ -272,7 +272,7 @@ impl RbwBackend {
 /// a file only this user can read, in a folder only this user can open.
 /// Each write has a file of its own until it moves, so that two at once
 /// never mix.
-fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         private_dir(dir)?;
@@ -346,6 +346,11 @@ fn app_dirs() -> Result<directories::ProjectDirs> {
     let [qualifier, organization, application] = APP_ID_PARTS;
     directories::ProjectDirs::from(qualifier, organization, application)
         .ok_or_else(|| Error::Other("this system has no home folder".into()))
+}
+
+/// The PIN's files, in the app's settings folder.
+pub fn pin_store() -> Result<crate::pin::PinStore> {
+    Ok(crate::pin::PinStore::new(app_dirs()?.config_dir()))
 }
 
 /// A folder of the app's for what lasts as long as the login session, such
@@ -803,6 +808,33 @@ impl Backend for RbwBackend {
 
     fn lock(&self, account: &AccountId) -> Result<()> {
         self.run(account, &["lock"], Wait::Local)
+    }
+
+    fn new_session(&self, account: &AccountId) -> Result<Secret> {
+        let output = self
+            .rbw
+            .run(Some(account), &["unlock", "--session"], None, Wait::Local)?;
+        let session = std::str::from_utf8(&output)
+            .ok()
+            .map(str::trim)
+            .filter(|session| !session.is_empty())
+            .ok_or_else(|| Error::Other("rbw made no session".into()))?;
+        Ok(Secret::new(session.to_string()))
+    }
+
+    fn unlock_with_session(&self, account: &AccountId, session: &Secret) -> Result<()> {
+        self.rbw.run_with_env(
+            Some(account),
+            &["unlock"],
+            None,
+            &[("RBW_SESSION", session.expose())],
+            Wait::Local,
+        )?;
+        Ok(())
+    }
+
+    fn lock_keeping_session(&self, account: &AccountId) -> Result<()> {
+        self.run(account, &["lock", "--keep-session"], Wait::Local)
     }
 
     fn sync(&self, account: &AccountId) -> Result<()> {

@@ -33,6 +33,15 @@ pub enum Error {
     /// [`Backend::unlock_item`](crate::Backend::unlock_item) and try again.
     #[error("the item asks for the master password again")]
     RepromptRequired,
+    /// The session no longer unlocks the vault, as after the master
+    /// password changed or the vault was locked without keeping it.
+    #[error("the session no longer unlocks the vault")]
+    SessionInvalid,
+    #[error("the PIN is incorrect")]
+    WrongPin { left: u8 },
+    /// No PIN is set, or too many wrong ones removed it.
+    #[error("no PIN is set")]
+    NoPin,
     #[error("Touch ID was canceled")]
     TouchIdCanceled,
     #[error("Touch ID can't unlock the account now")]

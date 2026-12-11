@@ -185,7 +185,8 @@ impl MenuBar {
                 let Some(account) = Accounts::global(cx).read(cx).current().cloned() else {
                     return;
                 };
-                let locking = backend::call(cx, move |backend| backend.lock(&account.id));
+                let lock = crate::pin::lock(account.id, cx);
+                let locking = backend::call(cx, lock);
                 cx.spawn(async move |_, cx| match locking.await {
                     Ok(()) => cx.update(accounts::refresh),
                     Err(error) => log::warn!("locking from the menu bar: {error}"),
