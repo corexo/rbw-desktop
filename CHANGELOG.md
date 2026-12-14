@@ -17,7 +17,7 @@
   rbw-agent has unlocked is unlocked in the browser.
 * The extension saves passkeys in the vault and signs in with them, the ones
   from Bitwarden too, and suggests them where a page asks. The private keys
-  stay in the app.
+  stay in the app, and when a PIN is set it verifies passkey requests.
 * Windows x64 preview: the app runs on real vaults with a native rbw-ng,
   shipped as one folder with `rbw.exe` and `rbw-agent.exe`, with its icon, the
   tray item and its panel, a start at sign-in, and one copy at a time. The command line tool

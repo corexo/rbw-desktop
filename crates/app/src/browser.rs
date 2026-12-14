@@ -11,8 +11,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use rbw_desktop_core::{
-    AccountId, Backend, ItemContent, ItemData, ItemId, ItemKind, LockState, Secret, Website,
-    host_from_uri,
+    AccountId, Backend, ItemContent, ItemData, ItemId, ItemKind, LockState, PinStore, Secret,
+    Website, host_from_uri,
 };
 use serde_json::{Value, json};
 
@@ -36,11 +36,12 @@ pub fn serve() {
         Ok(backend) => Ok(backend),
         Err(error) => Err(error.to_string()),
     };
+    let pin = rbw_desktop_core::pin_store().ok();
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     while let Some(request) = read_message(&mut input) {
         let answer = match &backend {
-            Ok(backend) => answer(backend, &request),
+            Ok(backend) => answer_with_pin(backend, pin.as_ref(), &request),
             Err(error) => json!({ "error": "unavailable", "message": error }),
         };
         if write_message(&mut output, &answer).is_err() {
@@ -69,8 +70,14 @@ fn write_message(output: &mut impl Write, message: &Value) -> std::io::Result<()
     output.flush()
 }
 
-/// The answer to one request of the extension.
+/// The answer to one request of the extension, without a PIN store.
+#[cfg(test)]
 fn answer(backend: &dyn Backend, request: &Value) -> Value {
+    answer_with_pin(backend, None, request)
+}
+
+/// The answer to one request of the extension.
+fn answer_with_pin(backend: &dyn Backend, pin: Option<&PinStore>, request: &Value) -> Value {
     let text = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or_default();
     let result = match text("type") {
         "logins" => logins(backend, text("url")),
@@ -89,16 +96,33 @@ fn answer(backend: &dyn Backend, request: &Value) -> Value {
             (!text("id").is_empty())
                 .then(|| (AccountId::new(text("account")), ItemId(text("id").into()))),
         ),
-        "passkeys" => passkeys::list(backend, request),
-        "passkey-get" => passkeys::sign_in(backend, request),
-        "passkey-check" => passkeys::check(backend, request),
-        "passkey-create" => passkeys::create(backend, request),
+        "passkeys" => passkeys::list(backend, pin, request),
+        "passkey-get" => passkeys::sign_in(backend, pin, request),
+        "passkey-check" => passkeys::check(backend, pin, request),
+        "passkey-create" => passkeys::create(backend, pin, request),
         // only whether this program answers
         "hello" => Ok(json!({})),
         other => Err(Refusal::Request(format!("unknown request {other:?}"))),
     };
     result.unwrap_or_else(|refusal| match refusal {
         Refusal::Locked => json!({ "error": "locked" }),
+        Refusal::PinRequired => json!({
+            "error": "pin-required",
+            "message": "Set a PIN in Fastwarden Settings > Accounts to verify passkeys.",
+        }),
+        Refusal::WrongPin { left } => json!({
+            "error": "wrong-pin",
+            "left": left,
+            "message": if left == 1 {
+                "Wrong PIN. 1 try left.".to_string()
+            } else {
+                format!("Wrong PIN. {left} tries left.")
+            },
+        }),
+        Refusal::NoPin => json!({
+            "error": "no-pin",
+            "message": "Too many wrong PINs. The PIN was removed.",
+        }),
         Refusal::Request(message) => json!({ "error": "request", "message": message }),
         Refusal::Backend(error) => json!({ "error": "backend", "message": error.to_string() }),
     })
@@ -107,6 +131,14 @@ fn answer(backend: &dyn Backend, request: &Value) -> Value {
 enum Refusal {
     /// No account is unlocked.
     Locked,
+    /// Passkey verification needs a PIN, and none is set.
+    PinRequired,
+    /// The PIN given didn't match.
+    WrongPin {
+        left: u8,
+    },
+    /// Too many wrong PINs removed it.
+    NoPin,
     Request(String),
     Backend(rbw_desktop_core::Error),
 }

@@ -8,6 +8,10 @@
     h1 { margin: 0 0 4px; font-size: 15px; }
     #site { margin: 0 0 14px; color: #9aa0aa; }
     #note { margin: 0 0 12px; color: #ffb4a8; }
+    #pin { display: block; box-sizing: border-box; width: 100%; margin: 0 0 10px; padding: 9px 12px; border: 1px solid #3c424d; border-radius: 8px; background: #16181d; color: inherit; font: inherit; }
+    #pin:focus { border-color: #3d7bfd; outline: none; }
+    #pin:disabled { opacity: .6; }
+    #pin[hidden] { display: none; }
     button { display: block; width: 100%; margin: 0 0 6px; padding: 9px 12px; border: 0; border-radius: 8px; background: #2c3038; color: inherit; font: inherit; text-align: left; cursor: pointer; }
     button:hover, button:focus { background: #3d7bfd; outline: none; }
     button:disabled { opacity: .6; cursor: default; }
@@ -20,6 +24,7 @@
   <h1 id="title"></h1>
   <p id="site"></p>
   <p id="note" role="alert" hidden></p>
+  <input id="pin" type="password" placeholder="Fastwarden PIN" autocomplete="off" hidden disabled>
   <div id="choices"></div>
   <button id="no" disabled>Use the browser instead</button>
   <script src="passkey.js"></script>

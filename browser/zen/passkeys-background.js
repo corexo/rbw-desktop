@@ -9,13 +9,17 @@ const CHOICE = browser.runtime.getURL("passkey.html");
 const questions = new Map();
 
 // One of the choices, each [title, details, value], or null for none.
-async function choose(job, title, choices, note) {
+async function choose(job, title, choices, note, pin = false) {
   if (job.gone) return null;
   const id = crypto.randomUUID();
   const answered = new Promise((resolve) => {
     questions.set(id, {
-      shown: { site: new URL(job.url).origin, title, note, choices: choices.map(([text, details]) => [text, details]) },
-      answer: (index) => resolve(choices[index]?.[2] ?? null),
+      shown: { site: new URL(job.url).origin, title, note, pin, choices: choices.map(([text, details]) => [text, details]) },
+      answer: (reply) => {
+        const index = typeof reply === "number" ? reply : reply?.index ?? -1;
+        const value = choices[index]?.[2] ?? null;
+        resolve(value ? { value, pin: reply?.pin } : null);
+      },
     });
     job.cancel = () => resolve(null);
   });
@@ -35,31 +39,54 @@ async function choose(job, title, choices, note) {
   }
 }
 
-// The app's answer, once the vault is unlocked.
+// The app's answer, once the vault is unlocked and a required PIN is set.
 async function unlocked(job, type) {
   for (;;) {
     const answer = await ask({ ...job.request, type, url: job.url });
-    if (answer.error !== "locked") return answer;
-    if (!(await choose(job, "Fastwarden is locked", [["Try again", "Unlock it in the app first", true]]))) return answer;
+    if (answer.error === "locked") {
+      if (!(await choose(job, "Fastwarden is locked", [["Try again", "Unlock it in the app first", true]]))) return answer;
+      continue;
+    }
+    if (!answer.error && answer.pin === "missing" && !answer.excluded && (type !== "passkeys" || answer.passkeys.length > 0)) {
+      if (!(await choose(
+        job,
+        "Verification required",
+        [["Try again", "Set a PIN in Fastwarden Settings → Accounts first", true]],
+        "This site requires a PIN, and none is set in Fastwarden.",
+      ))) return { error: "pin-required" };
+      continue;
+    }
+    return answer;
   }
 }
 
-const problem = (answer) => (answer.error === "locked"
-  ? "Fastwarden is locked. Unlock it in the app, then try again."
-  : `That didn't work: ${answer.message ?? answer.error}`);
+const problem = (answer) => {
+  if (answer.error === "locked") return "Fastwarden is locked. Unlock it in the app, then try again.";
+  if (answer.error === "wrong-pin" || answer.error === "no-pin" || answer.error === "pin-required") {
+    return answer.message ?? answer.error;
+  }
+  return `That didn't work: ${answer.message ?? answer.error}`;
+};
 
 // What the page gets is a credential, word that it has one already, or
 // neither: the browser goes on.
 const BROWSER = {};
 
 // Until one of the choices worked, or none is taken.
-async function settle(job, type, title, choices) {
+async function settle(job, type, title, choices, needsPin = false) {
   let note;
   for (;;) {
-    const chosen = await choose(job, title, choices, note);
-    if (!chosen || job.gone) return BROWSER;
-    const answer = await ask({ ...job.request, ...chosen, type, url: job.url });
+    const picked = await choose(job, title, choices, note, needsPin);
+    if (!picked || job.gone) return BROWSER;
+    const answer = await ask({
+      ...job.request,
+      ...picked.value,
+      ...(needsPin ? { pin: picked.pin } : {}),
+      type,
+      url: job.url,
+    });
     if (!answer.error) return { credential: answer };
+    if (answer.error === "no-pin" && job.request.userVerification !== "required") needsPin = false;
     note = problem(answer);
   }
 }
@@ -68,7 +95,8 @@ async function signIn(job) {
   const found = await unlocked(job, "passkeys");
   if (found.error || !found.passkeys.length) return BROWSER;
   return settle(job, "passkey-get", `Sign in to ${found.rpId} with a passkey`,
-    found.passkeys.map((passkey) => [passkey.username || passkey.name, passkey.name, passkey]));
+    found.passkeys.map((passkey) => [passkey.username || passkey.name, passkey.name, passkey]),
+    found.pin === "required");
 }
 
 async function create(job) {
@@ -80,7 +108,8 @@ async function create(job) {
   }
   const logins = found.logins.map((login) => [`Add to ${login.name}`, login.username, login]);
   return settle(job, "passkey-create", `Save a passkey for ${job.request.userName || found.rpId} in Fastwarden?`,
-    [...logins, ["Save as a new login", found.rpId, { id: "" }]]);
+    [...logins, ["Save as a new login", found.rpId, { id: "" }]],
+    found.pin === "required");
 }
 
 browser.runtime.onConnect.addListener((port) => {

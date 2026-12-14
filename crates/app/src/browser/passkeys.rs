@@ -2,8 +2,9 @@
 //! and the private keys never go to the browser. The extension names the
 //! page's address as the browser knows it, and the website's id is checked
 //! against that; what the page signs in to is written here, not taken from
-//! the page. The person's click in the extension, in an unlocked vault,
-//! counts as their verification.
+//! the page. When the user has set a PIN, it verifies the user for passkeys
+//! unless the website discourages verification; the UV flag is set only when
+//! the PIN checked out.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,8 +14,8 @@ use p256::elliptic_curve::Generate as _;
 use p256::elliptic_curve::sec1::ToSec1Point as _;
 use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, EncodePublicKey as _};
 use rbw_desktop_core::{
-    AccountId, Backend, ItemContent, ItemData, ItemId, ItemKind, ItemSummary, Passkey, Secret,
-    Website, format_time,
+    AccountId, Backend, Error, ItemContent, ItemData, ItemId, ItemKind, ItemSummary, Passkey,
+    PinStore, Secret, Website, format_time,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -23,10 +24,58 @@ use super::{Refusal, same_site, unlocked};
 
 /// ECDSA with P-256 and SHA-256, the only kind Bitwarden keeps.
 const ES256: i64 = -7;
-// The authenticator data's flags: the person was there and verified, and
-// the passkey can be and is synced.
-const PRESENT: u8 = 0x01 | 0x04 | 0x08 | 0x10;
+// The authenticator data's flags: the person was there, and the passkey
+// can be and is synced. VERIFIED is added only when the PIN checked out.
+const PRESENT: u8 = 0x01 | 0x08 | 0x10;
+const VERIFIED: u8 = 0x04;
 const WITH_CREDENTIAL: u8 = 0x40;
+
+fn verification_policy(request: &Value) -> &str {
+    match text(request, "userVerification") {
+        "required" => "required",
+        "discouraged" => "discouraged",
+        _ => "preferred",
+    }
+}
+
+/// Whether the extension should ask for the PIN, tell the user to set one,
+/// or proceed with a click.
+fn pin_requirement(pin: Option<&PinStore>, request: &Value) -> &'static str {
+    let uv = verification_policy(request);
+    if uv == "discouraged" {
+        return "none";
+    }
+    if pin.is_some_and(PinStore::is_set) {
+        return "required";
+    }
+    if uv == "required" { "missing" } else { "none" }
+}
+
+/// Checks the PIN when verification is needed, returning whether the user
+/// was verified (for the WebAuthn UV flag).
+fn verify(pin: Option<&PinStore>, request: &Value) -> Result<bool, Refusal> {
+    let uv = verification_policy(request);
+    if uv == "discouraged" {
+        return Ok(false);
+    }
+    let Some(store) = pin.filter(|store| store.is_set()) else {
+        return if uv == "required" {
+            Err(Refusal::PinRequired)
+        } else {
+            Ok(false)
+        };
+    };
+    let given = text(request, "pin");
+    if given.is_empty() {
+        return refuse("enter your PIN");
+    }
+    match store.open(&Secret::new(given)) {
+        Ok(_key) => Ok(true),
+        Err(Error::WrongPin { left }) => Err(Refusal::WrongPin { left }),
+        Err(Error::NoPin) => Err(Refusal::NoPin),
+        Err(error) => Err(Refusal::Backend(error)),
+    }
+}
 
 fn refuse<T>(message: &str) -> Result<T, Refusal> {
     Err(Refusal::Request(message.into()))
@@ -143,7 +192,11 @@ fn stored(
 
 /// The passkeys the page can be signed in to with: those it names, or
 /// those that need no username when it names none.
-pub fn list(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> {
+pub fn list(
+    backend: &dyn Backend,
+    pin: Option<&PinStore>,
+    request: &Value,
+) -> Result<Value, Refusal> {
     let site = Site::of(request)?;
     let allowed = ids(request, "allow");
     let passkeys: Vec<_> = stored(backend, &site)?
@@ -167,15 +220,24 @@ pub fn list(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> {
             })
         })
         .collect();
-    Ok(json!({ "rpId": site.rp_id, "passkeys": passkeys }))
+    Ok(json!({
+        "rpId": site.rp_id,
+        "pin": pin_requirement(pin, request),
+        "passkeys": passkeys,
+    }))
 }
 
 /// Signs in to the page with the passkey chosen.
-pub fn sign_in(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> {
+pub fn sign_in(
+    backend: &dyn Backend,
+    pin: Option<&PinStore>,
+    request: &Value,
+) -> Result<Value, Refusal> {
     let site = Site::of(request)?;
     let client_data = site.client_data("webauthn.get", request)?;
     let wanted = decode(text(request, "credentialId"));
     let account = AccountId::new(text(request, "account"));
+    let verified = verify(pin, request)?;
     let mut item = backend.item(&account, &ItemId(text(request, "id").into()))?;
     let ItemContent::Login(login) = &mut item.data.content else {
         return refuse("not a login");
@@ -201,7 +263,8 @@ pub fn sign_in(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal>
         passkey.counter = counter.to_string();
         backend.edit_item(&account, &item.id, &item.data)?;
     }
-    let data = site.authenticator_data(PRESENT, counter);
+    let flags = PRESENT | if verified { VERIFIED } else { 0 };
+    let data = site.authenticator_data(flags, counter);
     let signed = [&data[..], &Sha256::digest(&client_data)].concat();
     let signature: Signature = key.sign(&signed);
     backend.item_used(&account, &item.id).ok();
@@ -253,7 +316,11 @@ fn hosts(
 }
 
 /// What to ask before a passkey is made for the page: where it can go.
-pub fn check(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> {
+pub fn check(
+    backend: &dyn Backend,
+    pin: Option<&PinStore>,
+    request: &Value,
+) -> Result<Value, Refusal> {
     let site = Site::of(request)?;
     let algorithms = request.get("algorithms").and_then(Value::as_array);
     if algorithms.is_some_and(|known| !known.is_empty() && !known.contains(&json!(ES256))) {
@@ -276,6 +343,7 @@ pub fn check(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> {
         .collect();
     Ok(json!({
         "rpId": site.rp_id,
+        "pin": pin_requirement(pin, request),
         "excluded": excluded(backend, &site, request)?,
         "logins": logins,
     }))
@@ -295,7 +363,11 @@ fn add(data: &mut ItemData, passkey: Passkey) -> Result<(), Refusal> {
 
 /// Makes a passkey for the page and saves it, in the login chosen or in a
 /// new one. The page gets it only once the server has it.
-pub fn create(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> {
+pub fn create(
+    backend: &dyn Backend,
+    pin: Option<&PinStore>,
+    request: &Value,
+) -> Result<Value, Refusal> {
     let site = Site::of(request)?;
     let client_data = site.client_data("webauthn.create", request)?;
     let user_handle = decode(text(request, "userId"));
@@ -305,6 +377,7 @@ pub fn create(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> 
     if excluded(backend, &site, request)? {
         return refuse("there is a passkey for it already");
     }
+    let verified = verify(pin, request)?;
     let some = |key| Some(text(request, key).to_owned()).filter(|text| !text.is_empty());
 
     let key = p256::SecretKey::generate();
@@ -356,7 +429,8 @@ pub fn create(backend: &dyn Backend, request: &Value) -> Result<Value, Refusal> 
     }
 
     let point = public.to_sec1_point(false);
-    let mut data = site.authenticator_data(PRESENT | WITH_CREDENTIAL, 0);
+    let flags = PRESENT | WITH_CREDENTIAL | if verified { VERIFIED } else { 0 };
+    let mut data = site.authenticator_data(flags, 0);
     // No model: the zeros say it isn't told, as without an attestation.
     data.extend([0; 16]);
     data.extend([0, 16]);
@@ -388,7 +462,7 @@ mod tests {
     use p256::pkcs8::DecodePublicKey as _;
     use rbw_desktop_core::FakeBackend;
 
-    use super::super::answer;
+    use super::super::{answer, answer_with_pin};
     use super::*;
 
     const CHALLENGE: &str = "Y2hhbGxlbmdl";
@@ -439,7 +513,7 @@ mod tests {
         );
         let data = bytes("authenticatorData");
         assert_eq!(data[..32], Sha256::digest("example.org")[..]);
-        assert_eq!(data[32], 0x1d);
+        assert_eq!(data[32], 0x19);
         let key = VerifyingKey::from_public_key_der(
             &decode(made["publicKey"].as_str().unwrap()).unwrap(),
         )
@@ -457,7 +531,7 @@ mod tests {
         let attestation = decode(made["attestationObject"].as_str().unwrap()).unwrap();
         let data = decode(made["authenticatorData"].as_str().unwrap()).unwrap();
         assert_eq!(data.len(), 148);
-        assert_eq!(data[32], 0x5d);
+        assert_eq!(data[32], 0x59);
         assert!(attestation.ends_with(&data));
 
         let found = answer(
@@ -606,5 +680,103 @@ mod tests {
         );
         assert_eq!(id("b64._-8").unwrap(), [0xff, 0xef]);
         assert_eq!(id("nonsense"), None);
+    }
+
+    #[test]
+    fn pin_verifies_passkeys_when_set() {
+        let backend = backend();
+        let dir = std::env::temp_dir().join(format!("fw-passkey-pin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = PinStore::new(&dir);
+
+        // Without a PIN: required is refused, preferred works unverified.
+        let req_check = with(
+            new(&json!({ "userVerification": "required" })),
+            &json!({ "type": "passkey-check" }),
+        );
+        assert_eq!(
+            answer_with_pin(&backend, Some(&store), &req_check)["pin"],
+            "missing"
+        );
+        assert_eq!(
+            answer_with_pin(
+                &backend,
+                Some(&store),
+                &new(&json!({ "userVerification": "required" }))
+            )["error"],
+            "pin-required"
+        );
+
+        // With a PIN set: preferred and required need it, discouraged does not.
+        store.set(&Secret::new("123456")).unwrap();
+        assert_eq!(
+            answer_with_pin(&backend, Some(&store), &req_check)["pin"],
+            "required"
+        );
+        assert_eq!(
+            answer_with_pin(
+                &backend,
+                Some(&store),
+                &with(
+                    new(&json!({ "userVerification": "discouraged" })),
+                    &json!({ "type": "passkey-check" })
+                )
+            )["pin"],
+            "none"
+        );
+        // Empty PIN does not burn a try; wrong PIN does.
+        assert_eq!(
+            answer_with_pin(&backend, Some(&store), &new(&json!({})))["error"],
+            "request"
+        );
+        let wrong = answer_with_pin(&backend, Some(&store), &new(&json!({ "pin": "000000" })));
+        assert_eq!(wrong["error"], "wrong-pin");
+        assert_eq!(wrong["left"], 4);
+
+        // Correct PIN creates with UV flag set (0x5d).
+        let made = answer_with_pin(&backend, Some(&store), &new(&json!({ "pin": "123456" })));
+        let create_data = decode(made["authenticatorData"].as_str().unwrap()).unwrap();
+        assert_eq!(create_data[32], 0x5d);
+
+        let found = answer_with_pin(
+            &backend,
+            Some(&store),
+            &json!({ "type": "passkeys", "url": "https://example.org/", "allow": [] }),
+        );
+        assert_eq!(found["pin"], "required");
+        let passkey = &found["passkeys"][0];
+
+        // Sign in with wrong PIN fails; with right PIN succeeds and sets UV (0x1d).
+        let get = with(
+            json!({ "type": "passkey-get", "url": "https://example.org/", "rpId": "example.org",
+                    "challenge": CHALLENGE }),
+            passkey,
+        );
+        let wrong_get = answer_with_pin(
+            &backend,
+            Some(&store),
+            &with(get.clone(), &json!({ "pin": "999999" })),
+        );
+        assert_eq!(wrong_get["error"], "wrong-pin");
+        assert_eq!(wrong_get["left"], 4);
+
+        let signed = answer_with_pin(
+            &backend,
+            Some(&store),
+            &with(get.clone(), &json!({ "pin": "123456" })),
+        );
+        let get_data = decode(signed["authenticatorData"].as_str().unwrap()).unwrap();
+        assert_eq!(get_data[32], 0x1d);
+
+        // Discouraged signs in without PIN and with UV=0 (0x19).
+        let unverified = answer_with_pin(
+            &backend,
+            Some(&store),
+            &with(get, &json!({ "userVerification": "discouraged" })),
+        );
+        let unverified_data = decode(unverified["authenticatorData"].as_str().unwrap()).unwrap();
+        assert_eq!(unverified_data[32], 0x19);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

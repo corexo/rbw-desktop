@@ -136,6 +136,7 @@
         rpId: asked.rpId ?? "",
         challenge: encode(asked.challenge),
         allow: (asked.allowCredentials ?? []).map(({ id }) => encode(id)),
+        userVerification: asked.userVerification ?? "preferred",
       };
     } catch {
       return browserGet(options); // which says what is wrong with it
@@ -162,6 +163,7 @@
         challenge: encode(asked.challenge),
         algorithms: asked.pubKeyCredParams.map(({ alg }) => alg),
         exclude: (asked.excludeCredentials ?? []).map(({ id }) => encode(id)),
+        userVerification: asked.authenticatorSelection?.userVerification ?? "preferred",
       };
     } catch {
       return browserCreate(options);
