@@ -1139,21 +1139,17 @@ impl VaultView {
         self.locking = true;
         let account = self.account_id();
         let locked = account.clone();
-        self.lock_task = backend::request(
-            cx,
-            move |backend| backend.lock(&account),
-            |this, result, cx| {
-                this.locking = false;
-                match result {
-                    Ok(()) => {
-                        vault_cache::clear_account(&locked, cx);
-                        cx.emit(Request::Locked(locked));
-                        crate::accounts::refresh(cx);
-                    }
-                    Err(error) => this.show_error(&error, cx),
+        self.lock_task = backend::request(cx, crate::pin::lock(account, cx), |this, result, cx| {
+            this.locking = false;
+            match result {
+                Ok(()) => {
+                    vault_cache::clear_account(&locked, cx);
+                    cx.emit(Request::Locked(locked));
+                    crate::accounts::refresh(cx);
                 }
-            },
-        );
+                Err(error) => this.show_error(&error, cx),
+            }
+        });
     }
 
     fn delete_selected(&mut self, _: &DeleteItem, window: &mut Window, cx: &mut Context<Self>) {

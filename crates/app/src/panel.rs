@@ -833,7 +833,7 @@ impl QuickPanel {
         let locked = account.clone();
         self.lock_task = backend::request(
             cx,
-            move |backend| backend.lock(&account),
+            crate::pin::lock(account, cx),
             move |this, result, cx| {
                 this.locking = false;
                 match result {

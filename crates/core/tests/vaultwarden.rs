@@ -397,6 +397,25 @@ fn against_vaultwarden() {
     assert_eq!(backend.items(&id).unwrap().len(), 6);
     assert_eq!(backend.item(&id, &bank.id), Err(Error::RepromptRequired));
 
+    // a session, as the PIN keeps: it unlocks while kept, and plain
+    // locking ends it
+    let session = backend.new_session(&id).unwrap();
+    backend.lock_keeping_session(&id).unwrap();
+    assert_eq!(backend.account(&id).unwrap().state, LockState::Locked);
+    assert_eq!(backend.new_session(&id), Err(Error::Locked));
+    assert_eq!(
+        backend.unlock_with_session(&id, &"bm90IGEgc2Vzc2lvbg==".into()),
+        Err(Error::SessionInvalid)
+    );
+    backend.unlock_with_session(&id, &session).unwrap();
+    assert_eq!(backend.items(&id).unwrap().len(), 6);
+    backend.lock(&id).unwrap();
+    assert_eq!(
+        backend.unlock_with_session(&id, &session),
+        Err(Error::SessionInvalid)
+    );
+    backend.unlock(&id, &password).unwrap();
+
     // an account with two-step login
     let two_step_email = env("RBW_DESKTOP_TEST_TWO_STEP_EMAIL");
     let other = backend.add_account(&server, &two_step_email).unwrap();

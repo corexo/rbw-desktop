@@ -306,6 +306,9 @@ pub fn sign_out(
             let result = removed.await;
             cx.update(|cx| {
                 cx.default_global::<SigningOut>().0.remove(&id);
+                if result.is_ok() {
+                    crate::pin::forget(&id, cx);
+                }
                 if let Err(error) = result {
                     asked
                         .update(cx, |_, window, cx| failed(error, window, cx))

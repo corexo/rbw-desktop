@@ -15,6 +15,7 @@ mod fake;
 mod generator;
 mod icon;
 mod item;
+pub mod pin;
 mod rbw;
 mod secret;
 mod settings;
@@ -43,7 +44,8 @@ pub use item::{
 };
 /// Minimum rbw-ng release supported by the Unix backend.
 pub const REQUIRED_RBW: &str = "1.19.0";
-pub use rbw::{RBW_ENV, RbwBackend, session_dir};
+pub use pin::{PinKey, PinStore};
+pub use rbw::{RBW_ENV, RbwBackend, pin_store, session_dir};
 pub use secret::Secret;
 pub use settings::{Preferences, SortOrder, WindowPlace};
 pub use ssh::{SshAgentStatus, SshKeySummary, SshService, SshUses};
@@ -102,6 +104,19 @@ pub trait Backend: Send + Sync {
     fn unlock_with_touch_id(&self, account: &AccountId) -> Result<()>;
 
     fn lock(&self, account: &AccountId) -> Result<()>;
+
+    /// A new session key for the unlocked vault, which
+    /// [`Backend::unlock_with_session`] takes to unlock it again, also after
+    /// the agent restarted, until [`Backend::lock`] or a newer session ends
+    /// it. It replaces the one before.
+    fn new_session(&self, account: &AccountId) -> Result<Secret>;
+
+    /// Unlocks with a session key from [`Backend::new_session`]. Fails with
+    /// [`Error::SessionInvalid`] once that session has ended.
+    fn unlock_with_session(&self, account: &AccountId, session: &Secret) -> Result<()>;
+
+    /// Locks and keeps the session, unlike [`Backend::lock`].
+    fn lock_keeping_session(&self, account: &AccountId) -> Result<()>;
 
     /// Syncs the local copy of the vault with the server now. The agent
     /// also syncs on its own.

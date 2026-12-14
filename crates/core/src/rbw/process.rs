@@ -168,10 +168,11 @@ impl Rbw {
         std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
         command
             .args(args)
+            // one of ours, if any, not the person's
+            .env_remove("RBW_SESSION")
             .envs(env.iter().copied())
             .env("RBW_NONINTERACTIVE", "1")
             .env("RBW_ERROR_FORMAT", "json")
-            .env_remove("RBW_SESSION")
             // rbw starts the rbw-agent beside it, which must be its own
             .env_remove("RBW_AGENT")
             .stdin(if stdin.is_some() {
@@ -426,7 +427,8 @@ fn failure(stderr: &str) -> Failure {
 fn error_from(error: JsonError) -> Error {
     match error.code.as_str() {
         "not_logged_in" => Error::NotSignedIn,
-        "locked" | "session_invalid" => Error::Locked,
+        "locked" => Error::Locked,
+        "session_invalid" => Error::SessionInvalid,
         "input_required" => Error::PasswordRequired,
         "incorrect_password" => Error::WrongPassword,
         "two_step_required" => Error::TwoStepRequired {
