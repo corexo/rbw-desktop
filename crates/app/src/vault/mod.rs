@@ -1492,6 +1492,7 @@ mod tests {
             reprompt: false,
             editable: true,
             modified: None,
+            passkeys: vec![],
         }
     }
 

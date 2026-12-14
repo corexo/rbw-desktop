@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 use rbw_desktop_core::{
     Backend, Card, CharacterClasses, Characters, CustomField, Error, FieldValue, FolderId,
     GeneratorOptions, Identity, ItemContent, ItemData, ItemKind, LockState, Login, LoginCode,
-    OtherRbw, Preferences, RbwBackend, Secret, Server, SortOrder, SshKey, TwoStepMethod, UriMatch,
-    Website, WindowPlace,
+    OtherRbw, Passkey, Preferences, RbwBackend, Secret, Server, SortOrder, SshKey, TwoStepMethod,
+    UriMatch, Website, WindowPlace,
 };
 
 // an unencrypted ed25519 key, made for this test
@@ -56,6 +56,19 @@ fn login(name: &str, password: &str) -> ItemData {
             uri: "https://github.com".into(),
             matching: Some(UriMatch::Host),
         }],
+        passkeys: Some(vec![Passkey {
+            credential_id: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            key_type: "public-key".into(),
+            key_algorithm: "ECDSA".into(),
+            key_curve: "P-256".into(),
+            private_key: "not a real one".into(),
+            rp_id: "github.com".into(),
+            user_name: Some("octo".into()),
+            counter: "0".into(),
+            discoverable: "true".into(),
+            creation_date: "2026-11-24T09:41:07.000Z".into(),
+            ..Passkey::default()
+        }]),
     });
     data
 }
@@ -103,6 +116,8 @@ fn against_vaultwarden() {
     let created = backend.create_item(&id, &github).unwrap();
     assert_eq!(created.subtitle.as_deref(), Some("octo"));
     assert!(created.has_code && created.editable);
+    assert_eq!(created.passkeys[0].rp_id, "github.com");
+    assert!(created.passkeys[0].private_key.is_empty());
     assert_eq!(created.folder, Some(folder.id.clone()));
     let read = backend.item(&id, &created.id).unwrap();
     assert!(read.data.revision.is_some());

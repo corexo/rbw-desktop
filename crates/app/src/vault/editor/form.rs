@@ -362,6 +362,7 @@ mod tests {
                     matching: None,
                 },
             ],
+            passkeys: None,
         });
         data
     }

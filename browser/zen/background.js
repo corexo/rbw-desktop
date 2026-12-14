@@ -61,6 +61,13 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
       }
       return checked;
     }
+    // Which passkeys there are, to suggest one; passkeys-background.js
+    // does the rest. Not for a page's frames.
+    case "passkeys":
+      if (sender.frameId !== 0) return { error: "request" };
+      return ask({ type: "passkeys", rpId: message.rpId, allow: message.allow, url: sender.url });
+    case "hello":
+      return ask({ type: "hello" });
     // The page asks again once it has loaded, after the form sent it away.
     case "pending":
       offer(sender.tab.id);
