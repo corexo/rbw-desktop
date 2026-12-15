@@ -9,7 +9,7 @@ Use the `Fastwarden-Windows-x64` artifact from the Windows x64 workflow. It is a
 | `rbw-agent.exe` | Agent launched on demand by the CLI |
 | `browser-extension/` | Existing optional browser-extension payload |
 
-The three executables target `x86_64-pc-windows-msvc`. The CLI and agent must be built from the **same commit** in `packaging/rbw-ng-windows-revision` (`corexo/rbw-ng`, currently `864c3f52afe73552c619205f330316c7c20b0011`). The separate Unix pin is not a Windows substitute. The smoke probe is not part of the installed payload.
+The three executables target `x86_64-pc-windows-msvc`. The CLI and agent must be built from the **same commit** in `packaging/rbw-ng-windows-revision` (`corexo/rbw-ng`, currently `015048a185c5a13847cb701cfdec86f313e147b0`). The separate Unix pin is not a Windows substitute. The smoke probe is not part of the installed payload.
 
 ## Start contract
 

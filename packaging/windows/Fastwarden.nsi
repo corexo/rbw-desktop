@@ -36,6 +36,11 @@ ShowUninstDetails show
   !insertmacro ${action} "\browser-extension" "content.js"
   !insertmacro ${action} "\browser-extension" "icon.png"
   !insertmacro ${action} "\browser-extension" "manifest.json"
+  !insertmacro ${action} "\browser-extension" "passkey.html"
+  !insertmacro ${action} "\browser-extension" "passkey.js"
+  !insertmacro ${action} "\browser-extension" "passkeys-background.js"
+  !insertmacro ${action} "\browser-extension" "passkeys-page.js"
+  !insertmacro ${action} "\browser-extension" "passkeys.js"
   !insertmacro ${action} "\browser-extension" "popup.html"
   !insertmacro ${action} "\browser-extension" "popup.js"
 !macroend

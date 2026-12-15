@@ -8,7 +8,9 @@ fn main() {
     let id = AccountId::new(profile);
     let backend = RbwBackend::new().expect("adjacent rbw.exe");
     assert_eq!(backend.account(&id).unwrap().state, LockState::SignedOut);
-    backend.lock(&id).expect("real agent must acknowledge Lock over IPC");
+    backend
+        .lock(&id)
+        .expect("real agent must acknowledge Lock over IPC");
     println!("RbwBackend: Lock ACK from sibling rbw-ng agent");
 }
 

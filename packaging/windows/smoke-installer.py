@@ -15,7 +15,24 @@ HKCU = winreg.HKEY_CURRENT_USER
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 ARP = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Fastwarden"
 BROWSER = r"Software\Mozilla\NativeMessagingHosts\fastwarden"
-PAYLOAD = ("Fastwarden.exe", "rbw.exe", "rbw-agent.exe", "browser-extension/manifest.json", "LICENSE.txt", "rbw-ng-LICENSE.txt")
+PAYLOAD = (
+    "Fastwarden.exe",
+    "rbw.exe",
+    "rbw-agent.exe",
+    "LICENSE.txt",
+    "rbw-ng-LICENSE.txt",
+    "browser-extension/background.js",
+    "browser-extension/content.js",
+    "browser-extension/icon.png",
+    "browser-extension/manifest.json",
+    "browser-extension/passkey.html",
+    "browser-extension/passkey.js",
+    "browser-extension/passkeys-background.js",
+    "browser-extension/passkeys-page.js",
+    "browser-extension/passkeys.js",
+    "browser-extension/popup.html",
+    "browser-extension/popup.js",
+)
 
 
 def require(condition, reason):
