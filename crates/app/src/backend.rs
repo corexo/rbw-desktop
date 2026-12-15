@@ -218,6 +218,9 @@ pub fn describe(error: &Error) -> &'static str {
         Error::ReadOnly => "This item can't be changed.",
         Error::InvalidItem(_) => "Some details of the item aren't valid.",
         Error::Server(_) => "The server refused the request.",
+        Error::WrongPin { .. } => "Incorrect PIN. Try again.",
+        Error::NoPin => "No PIN is set. Use your master password.",
+        Error::SessionInvalid => "The PIN no longer unlocks this account.",
         Error::PasswordRequired | Error::RepromptRequired => {
             "This needs your master password again."
         }
@@ -244,6 +247,25 @@ fn log_once(error: &Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_demo_can_start_with_three_unlocked_accounts() {
+        let demo = demo::backend("family,all-unlocked").unwrap();
+        let accounts = demo.accounts().unwrap();
+        assert_eq!(accounts.len(), 3);
+        for account in &accounts {
+            assert_eq!(account.state, rbw_desktop_core::LockState::Unlocked);
+            assert!(!demo.items(&account.id).unwrap().is_empty());
+        }
+        for (i, account) in accounts.iter().enumerate() {
+            assert!(
+                accounts[i + 1..]
+                    .iter()
+                    .all(|other| other.server != account.server),
+                "each account on its own server"
+            );
+        }
+    }
 
     #[test]
     fn each_error_people_meet_has_its_sentence() {

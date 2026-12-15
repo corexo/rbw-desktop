@@ -440,6 +440,7 @@ pub struct VaultView {
     drew: std::ops::Range<usize>,
     selected: Option<ItemId>,
     pending_reveal: PendingReveal,
+    pub(super) restricted_open: Option<ItemId>,
     /// The selection's row among `visible`, kept with them.
     selected_index: Option<usize>,
     /// Where the selection's highlight is drawn, in rows, as it slides.
@@ -558,6 +559,7 @@ impl VaultView {
             drew: 0..0,
             selected: None,
             pending_reveal: PendingReveal::default(),
+            restricted_open: None,
             selected_index: None,
             highlight_at: None,
             highlight_jumps: false,
@@ -639,8 +641,16 @@ impl VaultView {
         self.across.is_some()
     }
 
+    pub(crate) fn restrict_open(&mut self, item: ItemId) {
+        self.restricted_open = Some(item);
+    }
+
     pub(crate) fn owns_profile(&self, account: &Account) -> bool {
         crate::accounts::same_unlocked_profile(&self.account, account)
+    }
+
+    pub(crate) fn owner_is_unlocked(&self, cx: &App) -> bool {
+        crate::accounts::is_unlocked_profile(&self.account, cx)
     }
 
     fn account_id(&self) -> AccountId {
@@ -660,6 +670,9 @@ impl VaultView {
         }
         let synced = account.last_sync != self.last_sync;
         self.last_sync = account.last_sync;
+        if let Some(across) = &mut self.across {
+            across.accounts_changed(&self.accounts, &accounts);
+        }
         self.account = account;
         self.accounts = accounts;
         if synced {
@@ -683,7 +696,7 @@ impl VaultView {
     /// exists. The first time, the icons of the first rows come with them.
     /// What a search looks through, what the vault holds and the icons to
     /// read ahead are worked out with them, off the main thread.
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         if self.across.is_some() {
             self.load_across(cx);
         }
@@ -717,6 +730,9 @@ impl VaultView {
                 })
             },
             |this, result, cx| {
+                if !this.owner_is_unlocked(cx) {
+                    return;
+                }
                 match result {
                     Ok(loaded) => {
                         if let Some(icons) = loaded.icons {
@@ -925,6 +941,9 @@ impl VaultView {
     /// Selects an item; `by_pointer` when it was clicked, which counts as
     /// using it.
     fn select_by(&mut self, item: Option<ItemId>, by_pointer: bool, cx: &mut Context<Self>) {
+        if self.restricted_open != item {
+            self.restricted_open = None;
+        }
         self.pending_reveal.selection_changed(item.as_ref());
         if by_pointer && let Some(item) = &item {
             recent::used(&self.account.id, item, cx);
@@ -1120,6 +1139,7 @@ impl VaultView {
     /// sidebar and the list's menu showed, and whether the items have
     /// arrived yet or not.
     pub(crate) fn reveal(&mut self, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        self.restricted_open = None;
         self.discard_across(cx);
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
@@ -1172,21 +1192,17 @@ impl VaultView {
         self.dismiss_autofill(cx);
         let account = self.account_id();
         let locked = account.clone();
-        self.lock_task = backend::request(
-            cx,
-            move |backend| backend.lock(&account),
-            |this, result, cx| {
-                this.locking = false;
-                match result {
-                    Ok(()) => {
-                        vault_cache::clear_account(&locked, cx);
-                        cx.emit(Request::Locked(locked));
-                        crate::accounts::refresh(cx);
-                    }
-                    Err(error) => this.show_error(&error, cx),
+        self.lock_task = backend::request(cx, crate::pin::lock(account, cx), |this, result, cx| {
+            this.locking = false;
+            match result {
+                Ok(()) => {
+                    vault_cache::clear_account(&locked, cx);
+                    cx.emit(Request::Locked(locked));
+                    crate::accounts::refresh(cx);
                 }
-            },
-        );
+                Err(error) => this.show_error(&error, cx),
+            }
+        });
     }
 
     fn delete_selected(&mut self, _: &DeleteItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -1276,6 +1292,16 @@ impl VaultView {
                 }
             },
         );
+    }
+
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn start_new_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_item(&NewItem, window, cx);
+    }
+
+    /// Whether the sheet is open, with what may not be saved yet.
+    pub(crate) fn editing(&self) -> bool {
+        self.editor.as_ref().and_then(WeakEntity::upgrade).is_some()
     }
 
     /// Whether the sheet edits this item.
@@ -1524,6 +1550,7 @@ mod tests {
             reprompt: false,
             editable: true,
             modified: None,
+            passkeys: vec![],
         }
     }
 

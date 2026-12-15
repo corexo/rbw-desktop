@@ -199,8 +199,8 @@ Every package bundles `rbw` and `rbw-agent`, built from the rbw-ng checkout
 in `RBW_NG` (only read; built into `target/package/rbw-ng`) where the app
 finds them (`crates/core/README.md`): off `PATH`, until the command line
 tool links the terminal's `rbw` to them. Releases bundle the revision in
-`packaging/rbw-ng-revision`; the scripts say when the checkout is at
-another. `packaging/lib.sh` holds what the scripts share: the app's id, name
+`packaging/rbw-ng-revision`, for now of the fork `corexo/rbw-ng`, which has
+passkeys; the scripts say when the checkout is at another. `packaging/lib.sh` holds what the scripts share: the app's id, name
 and version, read from the code, the rbw-ng build, and the licences every
 package carries: ours, rbw-ng's, the Inter font's, the Rust crates' of both
 as cargo-about lists them (`packaging/licenses`), and a `copyright` file
@@ -660,6 +660,76 @@ Escape in the vault empties the search, then leaves its field.
   keyboard (`MainWindow` while loading, `QuickPanel` while it has no search
   field).
 - `Window::set_native_titlebar_visibility` exists only on macOS.
+
+## Browser extension
+
+`browser/zen` is a WebExtension for Zen and Firefox. It talks to the app
+through native messaging: the browser starts the app's own program with the
+extension's id among its arguments (`browser::started_by_browser`), and the
+app then answers on its standard input and output instead of opening a
+window (`crates/app/src/browser.rs`). It answers with what rbw-agent has
+unlocked, so the browser needs no password of its own.
+
+The app writes the host manifest `fastwarden.json` at each start: on Windows
+beside the app, with `HKCU\Software\Mozilla\NativeMessagingHosts\fastwarden`
+pointing at it; on macOS and Linux into the Mozilla and Zen folders. Only
+the extension `fastwarden@corexo.github.io` may start it.
+
+To load it: `about:debugging#/runtime/this-firefox` → *Load Temporary
+Add-on* → `browser/zen/manifest.json` (the Windows package has it in
+`browser-extension`). A temporary add-on is gone after a restart; to keep
+it, sign it on addons.mozilla.org as unlisted. Each signature needs a new
+`version` in the manifest.
+
+**Passkeys.** The app is the authenticator (`crates/app/src/browser/passkeys.rs`):
+it makes the keys, signs, and writes the client data from the address the
+browser gives `background.js`, so neither the page nor the extension sees a
+private key or names another website. `passkeys-page.js` runs in the page
+and stands before `navigator.credentials`, for the top page only.
+`passkeys-background.js` asks in a window of the extension's own
+(`passkey.html`), which the page can't cover or click: a choice there, with
+the vault unlocked, counts as the person's verification, and nothing is
+signed or saved without one. What `passkeys.js` suggests in a corner of the
+page is only an offer, confirmed in that window too. Whatever the app
+doesn't do (nothing stored, other algorithms, "Use the browser instead")
+goes to the browser. Passkeys are kept in Bitwarden's format, at most one
+made per login, since the official clients use only a login's first.
+`browser/test/passkeys.sh` runs all of it but Firefox itself.
+
+## Windows
+
+The Windows build is a preview. The `Windows x64` workflow builds the app for
+`x86_64-pc-windows-msvc` in release mode (a debug build compiles its shaders
+at run time from the build host's cargo registry and opens no window anywhere
+else) and uploads the artifact `Fastwarden-Windows-x64`: one folder with
+`Fastwarden.exe`, `rbw.exe` and `rbw-agent.exe`. The app runs the `rbw.exe`
+beside it; unpack the folder anywhere and start `Fastwarden.exe`.
+
+rbw-ng runs on Windows in the fork `corexo/rbw-ng` (branch `windows`) only,
+at the revision in `packaging/rbw-ng-windows-revision`. There the agent
+listens on named pipes that only the user's own processes can open, and the
+profiles live in `%APPDATA%\rbw[-profile]` and `%LOCALAPPDATA%\rbw[-profile]`.
+The app's own files are in `%APPDATA%\timothefcn\RbwDesktop`.
+
+The tray item opens the panel by itself, a window without a title bar or
+a place in the taskbar. "Start when you sign in" in Settings is a value in
+the registry's `Run` key of the user, which starts the app with
+`--background`: no window, while the tray item is on. A second launch reaches the
+first through a port on this computer, its number in `instance` in the
+cache folder. `crates/app/build.rs` puts `packaging/icon/fastwarden.ico`
+in the .exe, as resource 1, which GPUI's windows and the tray item use;
+only a build on Windows does, so a cross-compiled app has no tray item.
+
+Not on Windows yet: the command line tool's link, an installer and code
+signing.
+
+The core crate and rbw-ng cross-compile from Linux with
+`--target x86_64-pc-windows-gnu` (mingw-w64), which is enough to run
+`rbw.exe` and the backend's test against Vaultwarden on a Windows machine:
+build `cargo test -p rbw-desktop-core --test vaultwarden --no-run` for that
+target and run it with the variables `crates/core/tests/vaultwarden.sh`
+sets. It uses the real profile folders of the user it runs as, so only run
+it where rbw has no accounts.
 
 ## macOS
 

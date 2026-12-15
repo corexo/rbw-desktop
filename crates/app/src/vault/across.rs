@@ -67,6 +67,22 @@ impl Across {
             .unwrap_or_else(|| self.restore.clone())
     }
 
+    pub(super) fn accounts_changed(&mut self, before: &[Account], now: &[Account]) {
+        if let Selection::Item(owner, _) = self.selection_to_restore()
+            && !before
+                .iter()
+                .find(|account| account.id == owner)
+                .is_some_and(|old| {
+                    now.iter()
+                        .any(|current| crate::accounts::same_unlocked_profile(old, current))
+                })
+        {
+            // Profile names and item IDs can both recur after an account is replaced.
+            self.selected = None;
+            self.restore = Selection::Cleared;
+        }
+    }
+
     fn filter(&mut self, query: &str) {
         let Some(index) = &self.index else { return };
         self.visible = index
@@ -100,6 +116,8 @@ impl Across {
         }
     }
 }
+
+pub(super) const PROTECTED_OPEN_NOTICE: &str = "Confirmation required. Switch to this account using the account menu, then select the entry in its vault.";
 
 impl VaultView {
     #[cfg(all(test, feature = "headless-tests"))]
@@ -291,31 +309,27 @@ impl VaultView {
     }
 
     pub(crate) fn open_selected_across(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(row) = self.selected_across_row() {
-            self.open_across(row, window, cx);
+        if let Some(row) = self.selected_across_row().cloned() {
+            self.open_across(&row, window, cx);
         }
     }
 
     fn open_across(
-        &self,
+        &mut self,
         row: &search_index::SearchRow,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let accounts = Accounts::global(cx);
-        let accounts = accounts.read(cx);
-        let Some(request) = row.open_request(accounts.list()) else {
-            return;
-        };
         #[cfg(all(target_os = "macos", feature = "native-autofill"))]
         if let Some(expires) = self.across.as_ref().and_then(|across| across.autofill) {
-            if let Some(owner) = self
-                .accounts
-                .iter()
-                .find(|account| account.id == row.account)
-                && accounts
-                    .get(&row.account)
-                    .is_some_and(|current| crate::accounts::same_unlocked_profile(owner, current))
+            if row
+                .open_request(Accounts::global(cx).read(cx).list())
+                .is_some()
+                && let Some(owner) = self
+                    .accounts
+                    .iter()
+                    .find(|account| account.id == row.account)
+                && crate::accounts::is_unlocked_profile(owner, cx)
                 && row.item.summary.kind == rbw_desktop_core::ItemKind::Login
                 && !row.item.summary.reprompt
             {
@@ -328,13 +342,59 @@ impl VaultView {
                         owner: account_label(owner, &self.accounts),
                     },
                     self.list_focus.clone(),
-                    _window,
+                    window,
                     cx,
                 );
             }
             return;
         }
-        cx.emit(request);
+        let Some(owner) = self
+            .accounts
+            .iter()
+            .find(|owner| owner.id == row.account)
+            .cloned()
+        else {
+            return;
+        };
+        let row = row.clone();
+        let expected = owner.clone();
+        let requested_item = row.item.summary.id.clone();
+        self.menu_task = backend::request_in(
+            window,
+            cx,
+            move |backend| {
+                crate::accounts::read_from_unlocked_profile(backend, &expected, |id| {
+                    backend
+                        .items(id)?
+                        .into_iter()
+                        .find(|item| item.id == requested_item)
+                        .map(|item| item.reprompt)
+                        .ok_or(rbw_desktop_core::Error::NotFound)
+                })
+            },
+            move |this, result, window, cx| {
+                if this.across.is_none()
+                    || this.autofill_active()
+                    || !crate::accounts::is_unlocked_profile(&owner, cx)
+                {
+                    return;
+                }
+                match result {
+                    Ok(false) => {
+                        if let Some(request) =
+                            row.open_request(Accounts::global(cx).read(cx).list())
+                        {
+                            cx.emit(request);
+                        }
+                    }
+                    Ok(true) => crate::alerts::toast(PROTECTED_OPEN_NOTICE, window, cx),
+                    Err(error) => {
+                        crate::accounts::refresh(cx);
+                        this.show_error(&error, cx);
+                    }
+                }
+            },
+        );
     }
 
     #[cfg(all(target_os = "macos", feature = "native-autofill"))]

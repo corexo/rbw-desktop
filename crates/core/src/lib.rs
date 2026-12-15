@@ -1,6 +1,6 @@
 //! The backend of rbw-desktop. [`Backend`] is everything the interface asks
 //! of rbw: accounts, locking, the vault, the generator, settings and the SSH
-//! agent. [`RbwBackend`] implements it with rbw-ng's command line, and
+//! agent. On Unix, `RbwBackend` implements it with rbw-ng's command line, and
 //! [`FakeBackend`] with demo data.
 //!
 //! Every method blocks until it is done, some on the network, so call them
@@ -15,6 +15,7 @@ mod fake;
 mod generator;
 mod icon;
 mod item;
+pub mod pin;
 mod rbw;
 mod secret;
 mod settings;
@@ -39,9 +40,12 @@ pub use generator::{CharacterClasses, Characters, GeneratorOptions, Strength};
 pub use icon::{IconFormat, WebsiteIcon, host_from_uri};
 pub use item::{
     Card, CustomField, FieldValue, Folder, FolderId, Identity, Item, ItemContent, ItemData, ItemId,
-    ItemKind, ItemSummary, Login, Revision, SshKey, UriMatch, VerificationCode, Website,
+    ItemKind, ItemSummary, Login, Passkey, Revision, SshKey, UriMatch, VerificationCode, Website,
 };
-pub use rbw::{RBW_ENV, REQUIRED_RBW, RbwBackend, session_dir};
+/// Minimum rbw-ng release supported by the Unix backend.
+pub const REQUIRED_RBW: &str = "1.19.0";
+pub use pin::{PinKey, PinStore};
+pub use rbw::{RBW_ENV, RbwBackend, format_time, pin_store, session_dir};
 pub use secret::Secret;
 pub use settings::{Preferences, SortOrder, WindowPlace};
 pub use ssh::{SshAgentStatus, SshKeySummary, SshService, SshUses};
@@ -100,6 +104,19 @@ pub trait Backend: Send + Sync {
     fn unlock_with_touch_id(&self, account: &AccountId) -> Result<()>;
 
     fn lock(&self, account: &AccountId) -> Result<()>;
+
+    /// A new session key for the unlocked vault, which
+    /// [`Backend::unlock_with_session`] takes to unlock it again, also after
+    /// the agent restarted, until [`Backend::lock`] or a newer session ends
+    /// it. It replaces the one before.
+    fn new_session(&self, account: &AccountId) -> Result<Secret>;
+
+    /// Unlocks with a session key from [`Backend::new_session`]. Fails with
+    /// [`Error::SessionInvalid`] once that session has ended.
+    fn unlock_with_session(&self, account: &AccountId, session: &Secret) -> Result<()>;
+
+    /// Locks and keeps the session, unlike [`Backend::lock`].
+    fn lock_keeping_session(&self, account: &AccountId) -> Result<()>;
 
     /// Syncs the local copy of the vault with the server now. The agent
     /// also syncs on its own.
@@ -209,6 +226,7 @@ pub trait Backend: Send + Sync {
             reprompt: false,
             editable: false,
             modified: None,
+            passkeys: vec![],
         };
         self.cached_website_icon(account, &item)
     }

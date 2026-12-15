@@ -1,17 +1,18 @@
 //! The menu bar item's panel: the items used last, with a search through
 //! the whole vault, and the generator, with Open Vault and Lock under them.
-//! On macOS it hangs from the menu bar; elsewhere it is a small window near
-//! the pointer, or centred. It shows the account the main window shows,
+//! On macOS it hangs from the menu bar and on Windows it is by the tray
+//! item; elsewhere it is a small window near the pointer, or centred. It shows the account the main window shows,
 //! and closes on Escape or when it loses the keyboard.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui::Bounds;
 use gpui::base::input::{InputEvent, InputState};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity,
-    FocusHandle, Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, KeyBinding,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, DisplayId, Entity, FocusHandle,
+    Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString, Styled as _,
     Subscription, Task, UniformListScrollHandle, Window, WindowOptions, actions, div, point,
     prelude::FluentBuilder as _, px, size, uniform_list,
@@ -28,7 +29,7 @@ use rbw_desktop_ui::{
 };
 
 use crate::CloseWindow;
-use crate::accounts::{self, Accounts};
+use crate::accounts::{self, Accounts, ShowAccount};
 use crate::backend::{self, Load};
 use crate::clipboard;
 use crate::copied::CopiedSlot;
@@ -103,8 +104,14 @@ pub enum Anchor {
     },
     /// Where the pointer was, on the whole screen: the panel opens next to
     /// it, above it in the bottom half.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     Pointer(Point<Pixels>),
+    /// By the tray item, placed as its display counts.
+    #[cfg(windows)]
+    Tray {
+        item: Bounds<Pixels>,
+        display: DisplayId,
+    },
     Centered,
 }
 
@@ -170,7 +177,7 @@ fn origin(anchor: Anchor, cx: &App) -> Option<(Point<Pixels>, Option<DisplayId>)
             let display = cx.find_display(display)?.id();
             Some((under_item(item, screen, margin), Some(display)))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         Anchor::Pointer(at) => {
             let display = cx
                 .displays()
@@ -185,6 +192,19 @@ fn origin(anchor: Anchor, cx: &App) -> Option<(Point<Pixels>, Option<DisplayId>)
             };
             let at = point(at.x - SIZE.width / 2., y);
             Some((keep_on(at, screen, margin), None))
+        }
+        #[cfg(windows)]
+        Anchor::Tray { item, display } => {
+            // off the taskbar, which the display's free part leaves out
+            let area = cx.find_display(display)?.visible_bounds();
+            let above = item.top() - SIZE.height - margin;
+            let y = if above >= area.top() {
+                above
+            } else {
+                item.bottom() + margin
+            };
+            let at = point(item.center().x - SIZE.width / 2., y);
+            Some((keep_on(at, area, margin), Some(display)))
         }
         Anchor::Centered => None,
     }
@@ -214,15 +234,12 @@ fn under_item(item: Bounds<Pixels>, screen: Bounds<Pixels>, margin: Pixels) -> P
 /// The panel's corner at `at`, moved as little as needed for the panel to
 /// stay `margin` inside the display.
 fn keep_on(at: Point<Pixels>, display: Bounds<Pixels>, margin: Pixels) -> Point<Pixels> {
+    // not clamp: on a display smaller than the panel it panics; the top left stays on it
     point(
-        at.x.clamp(
-            display.left() + margin,
-            display.right() - SIZE.width - margin,
-        ),
-        at.y.clamp(
-            display.top() + margin,
-            display.bottom() - SIZE.height - margin,
-        ),
+        at.x.min(display.right() - SIZE.width - margin)
+            .max(display.left() + margin),
+        at.y.min(display.bottom() - SIZE.height - margin)
+            .max(display.top() + margin),
     )
 }
 
@@ -265,7 +282,6 @@ pub struct QuickPanel {
     unlocking: bool,
     unlock_task: Task<()>,
     locking: bool,
-    lock_task: Task<()>,
     /// Made when its tab is first shown.
     generator: Option<Entity<Generator>>,
     focus: FocusHandle,
@@ -282,7 +298,7 @@ pub struct QuickPanel {
 }
 
 impl QuickPanel {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // A pop-up without traffic lights; Linux draws no title bar here.
         #[cfg(target_os = "macos")]
         window.set_native_titlebar_visibility(false);
@@ -338,7 +354,6 @@ impl QuickPanel {
             unlocking: false,
             unlock_task: Task::ready(()),
             locking: false,
-            lock_task: Task::ready(()),
             generator: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
@@ -386,12 +401,13 @@ impl QuickPanel {
             self.unlocking = false;
         }
         let was_unlocked = self.loaded.is_some();
-        if unlocked != self.loaded {
-            let same_account = matches!(
-                (&unlocked, &self.loaded),
-                (Some((now, _)), Some((before, _))) if now == before
-            );
-            if !same_account {
+        let same_owner = self
+            .account
+            .as_ref()
+            .zip(account.as_ref())
+            .is_some_and(|(before, now)| crate::accounts::same_unlocked_profile(before, now));
+        if unlocked != self.loaded || (was_unlocked && !same_owner) {
+            if !same_owner || !was_unlocked {
                 self.forget_account(window, cx);
             }
             self.loaded = unlocked.clone();
@@ -412,8 +428,13 @@ impl QuickPanel {
                 }
             }
         }
-        if self.loaded.is_some() && !was_unlocked && self.tab == Tab::Passwords {
+        if self.loaded.is_some() && (!was_unlocked || !same_owner) && self.tab == Tab::Passwords {
             self.focus_search(window, cx);
+        }
+        // The search field goes with the vault: the keyboard stays in the
+        // panel, for its keys.
+        if self.loaded.is_none() && was_unlocked {
+            window.focus(&self.focus, cx);
         }
         self.account = account;
         cx.notify();
@@ -421,6 +442,10 @@ impl QuickPanel {
 
     /// Forgets the account shown, which locked or gave its place to another.
     fn forget_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unlock_task = Task::ready(());
+        self.unlocking = false;
+        self.locking = false;
+        self.pointed = None;
         self.load_task = Task::ready(());
         self.copy_task = Task::ready(());
         if let Some(asking) = self.asking.take() {
@@ -483,6 +508,11 @@ impl QuickPanel {
                 Ok((items, recent_ids, recent, icons))
             },
             move |this, result, cx| {
+                if !this.account.as_ref().is_some_and(|owner| {
+                    owner.id == for_cache && crate::accounts::is_unlocked_profile(owner, cx)
+                }) {
+                    return;
+                }
                 match result {
                     Ok((items, recent_ids, recent, icons)) => {
                         Icons::global(cx).update(cx, |known, cx| known.insert_cached(icons, cx));
@@ -808,21 +838,36 @@ impl QuickPanel {
             return;
         };
         self.locking = true;
-        let locked = account.clone();
-        self.lock_task = backend::request(
-            cx,
-            move |backend| backend.lock(&account),
-            move |this, result, cx| {
-                this.locking = false;
-                match result {
-                    Ok(()) => {
-                        vault_cache::clear_account(&locked, cx);
-                        accounts::refresh(cx);
-                    }
-                    Err(error) => this.say(backend::describe(&error), cx),
+        let owner = self.account.clone().expect("unlocked panel account");
+        let lock = crate::pin::lock(account, cx);
+        let work = backend::call(cx, lock);
+        let panel = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = work.await;
+            cx.update(|cx| {
+                if result.is_ok() {
+                    clipboard::account_closed(&owner.id, cx);
+                    vault_cache::clear_account(&owner.id, cx);
+                    accounts::refresh(cx);
                 }
-            },
-        );
+                panel
+                    .update(cx, |panel, cx| {
+                        if panel
+                            .account
+                            .as_ref()
+                            .is_some_and(|current| accounts::same_unlocked_profile(&owner, current))
+                        {
+                            panel.locking = false;
+                            if let Err(error) = result {
+                                panel.say(backend::describe(&error), cx);
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            });
+        })
+        .detach();
     }
 
     /// Unlocks with Touch ID, once at a time; the spinner keeps going until
@@ -850,6 +895,27 @@ impl QuickPanel {
                 cx.notify();
             },
         );
+    }
+
+    /// Shows another account, here and in the main window.
+    fn show_account(&mut self, id: AccountId, cx: &mut Context<Self>) {
+        Accounts::global(cx).update(cx, |accounts, cx| {
+            accounts.choose(Some(id), cx);
+            // The main window follows the next answer.
+            accounts.refresh(cx);
+        });
+    }
+
+    fn show_account_action(
+        &mut self,
+        action: &ShowAccount,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let account = Accounts::global(cx).read(cx).list().get(action.0).cloned();
+        if let Some(account) = account {
+            self.show_account(account.id, cx);
+        }
     }
 
     fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -882,6 +948,14 @@ impl QuickPanel {
             Some(LockState::Locked) => self.render_locked(cx),
             Some(LockState::SignedOut) | None => self.render_signed_out(cx),
         };
+        // Unlocked, the accounts come after the search field, which
+        // Shift-Tab leaves for the tabs.
+        let switcher = self
+            .loaded
+            .is_none()
+            .then(|| self.render_switcher(cx))
+            .flatten()
+            .map(|switcher| switcher.pb(px(8.)));
         div()
             .key_context(PASSWORDS)
             .on_action(cx.listener(Self::select_next))
@@ -893,8 +967,28 @@ impl QuickPanel {
             .min_h_0()
             .flex()
             .flex_col()
+            .children(switcher)
             .child(body)
             .into_any_element()
+    }
+
+    /// Every account, a click away, when there are several.
+    fn render_switcher(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let view = cx.entity().downgrade();
+        let all = Accounts::global(cx).read(cx).list().to_vec();
+        let shown = self.account.as_ref().map(|account| &account.id);
+        let switcher = accounts::switcher(&all, shown, true, cx, move |id, _, cx| {
+            view.update(cx, |this, cx| this.show_account(id.clone(), cx))
+                .ok();
+        });
+        (!switcher.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(switcher)
+        })
     }
 
     fn render_items(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -936,6 +1030,7 @@ impl QuickPanel {
             .flex()
             .flex_col()
             .child(div().flex().child(search_field(&self.search)))
+            .children(self.render_switcher(cx).map(|switcher| switcher.pt(px(8.))))
             .child(
                 div()
                     .flex()
@@ -1620,6 +1715,7 @@ impl Render for QuickPanel {
             })
             .on_action(cx.listener(Self::close_action))
             .on_action(cx.listener(Self::lock))
+            .on_action(cx.listener(Self::show_account_action))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .relative()
             .size_full()
@@ -1665,6 +1761,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_display_smaller_than_the_panel_keeps_its_top_left() {
+        let small = Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(300.)));
+        assert_eq!(
+            keep_on(point(px(100.), px(100.)), small, px(8.)),
+            point(px(8.), px(8.))
+        );
+    }
+
+    #[test]
     fn rows_offer_what_their_items_have() {
         let item = |kind, subtitle: Option<&str>, has_code| ItemSummary {
             id: ItemId("a".into()),
@@ -1679,6 +1784,7 @@ mod tests {
             reprompt: false,
             editable: true,
             modified: None,
+            passkeys: vec![],
         };
         let login = item(ItemKind::Login, Some("alex"), true);
         assert_eq!(

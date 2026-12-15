@@ -9,6 +9,7 @@ mod process;
 
 use std::collections::HashMap;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use command_line::Link;
 use icons::IconCache;
+pub use json::format_time;
 use json::{ItemJson, ProfileJson, ProfileStatusJson, StatusJson};
 pub use process::RBW_ENV;
 use process::{Failure, Rbw, Wait};
@@ -30,9 +32,6 @@ use crate::{
 
 /// How many recently used items each account keeps.
 const RECENT: usize = 20;
-
-/// The rbw-ng release with everything this backend uses.
-pub const REQUIRED_RBW: &str = "1.19.0";
 
 pub struct RbwBackend {
     rbw: Rbw,
@@ -58,7 +57,7 @@ const ICONS_OFF: u8 = 1;
 const ICONS_ON: u8 = 2;
 
 impl RbwBackend {
-    /// Finds an `rbw` that is [`REQUIRED_RBW`] or later: the one in
+    /// Finds an `rbw` that is [`crate::REQUIRED_RBW`] or later: the one in
     /// [`RBW_ENV`], else the one bundled with this program, else, for a
     /// build without one, the one on `PATH`.
     pub fn new() -> Result<Self> {
@@ -74,7 +73,11 @@ impl RbwBackend {
             home.join(".local/bin")
         };
         Ok(Self {
-            command_line: rbw.own().map(|own| Link::new(&folder, own)),
+            // none on Windows, where a link needs an administrator
+            command_line: rbw
+                .own()
+                .filter(|_| cfg!(unix))
+                .map(|own| Link::new(&folder, own)),
             rbw,
             home,
             preferences: dirs.config_dir().join("preferences.json"),
@@ -270,7 +273,7 @@ impl RbwBackend {
 /// a file only this user can read, in a folder only this user can open.
 /// Each write has a file of its own until it moves, so that two at once
 /// never mix.
-fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         private_dir(dir)?;
@@ -306,7 +309,31 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// The Unix modes this backend sets, which Windows has no use for: the
+/// app's folders are in the user's own, whose access list already keeps
+/// other users out, and what is made there inherits it.
+#[cfg(windows)]
+trait Mode {
+    fn mode(&mut self, mode: u32) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl Mode for std::fs::OpenOptions {
+    fn mode(&mut self, _mode: u32) -> &mut Self {
+        self
+    }
+}
+
+#[cfg(windows)]
+impl Mode for std::fs::DirBuilder {
+    fn mode(&mut self, _mode: u32) -> &mut Self {
+        self
+    }
 }
 
 // The app's folders, named after APP_ID's parts: macOS names them after the
@@ -320,6 +347,11 @@ fn app_dirs() -> Result<directories::ProjectDirs> {
     let [qualifier, organization, application] = APP_ID_PARTS;
     directories::ProjectDirs::from(qualifier, organization, application)
         .ok_or_else(|| Error::Other("this system has no home folder".into()))
+}
+
+/// The PIN's files, in the app's settings folder.
+pub fn pin_store() -> Result<crate::pin::PinStore> {
+    Ok(crate::pin::PinStore::new(app_dirs()?.config_dir()))
 }
 
 /// A folder of the app's for what lasts as long as the login session, such
@@ -777,6 +809,33 @@ impl Backend for RbwBackend {
 
     fn lock(&self, account: &AccountId) -> Result<()> {
         self.run(account, &["lock"], Wait::Local)
+    }
+
+    fn new_session(&self, account: &AccountId) -> Result<Secret> {
+        let output = self
+            .rbw
+            .run(Some(account), &["unlock", "--session"], None, Wait::Local)?;
+        let session = std::str::from_utf8(&output)
+            .ok()
+            .map(str::trim)
+            .filter(|session| !session.is_empty())
+            .ok_or_else(|| Error::Other("rbw made no session".into()))?;
+        Ok(Secret::new(session.to_string()))
+    }
+
+    fn unlock_with_session(&self, account: &AccountId, session: &Secret) -> Result<()> {
+        self.rbw.run_with_env(
+            Some(account),
+            &["unlock"],
+            None,
+            &[("RBW_SESSION", session.expose())],
+            Wait::Local,
+        )?;
+        Ok(())
+    }
+
+    fn lock_keeping_session(&self, account: &AccountId) -> Result<()> {
+        self.run(account, &["lock", "--keep-session"], Wait::Local)
     }
 
     fn sync(&self, account: &AccountId) -> Result<()> {

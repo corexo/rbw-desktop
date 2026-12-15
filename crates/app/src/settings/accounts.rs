@@ -1,14 +1,16 @@
 //! Accounts: each account on this computer with its server and state, to
-//! sign in or out of, and Touch ID for each on a Mac that has it; and
-//! adding another, which the main window does.
+//! sign in or out of, and Touch ID for each on a Mac that has it; adding
+//! another, which the main window does; and the PIN that unlocks them.
 
+use gpui::base::input::{InputEvent, InputState};
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Window, div, px, relative,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Task, Window, div, px, relative,
 };
-use rbw_desktop_core::{Account, LockState};
+use rbw_desktop_core::{Account, LockState, Secret, pin::MIN_LENGTH};
 use rbw_desktop_ui::{
-    ActiveTheme as _, ButtonStyle, IconName, avatar, button, card, setting_row, switch,
+    ActiveTheme as _, ButtonStyle, IconName, avatar, button, card, field_error, setting_row,
+    switch, text_field,
 };
 
 use super::store::Store;
@@ -16,22 +18,179 @@ use crate::accounts::server_name;
 use crate::accounts::{self, Accounts};
 use crate::alerts;
 use crate::backend;
+use crate::pin;
 use crate::window;
 
 pub struct AccountsPage {
     store: Entity<Store>,
+    new_pin: Entity<InputState>,
+    repeat_pin: Entity<InputState>,
+    pin_problem: Option<SharedString>,
+    setting_pin: Task<()>,
+    busy: bool,
     _subscriptions: [Subscription; 2],
 }
 
 impl AccountsPage {
-    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut field =
+            |placeholder: &'static str, cx: &mut Context<Self>| {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .masked(true)
+                        .placeholder(placeholder)
+                });
+                cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::PressEnter { .. } => this.set_pin(window, cx),
+                        InputEvent::Change => {
+                            if this.pin_problem.take().is_some() {
+                                cx.notify();
+                            }
+                        }
+                        InputEvent::Focus | InputEvent::Blur => {}
+                    }
+                })
+                .detach();
+                input
+            };
+        let new_pin = field("New PIN", cx);
+        let repeat_pin = field("Repeat PIN", cx);
         Self {
             _subscriptions: [
                 cx.observe(&Accounts::global(cx), |_, _, cx| cx.notify()),
                 cx.observe(&store, |_, _, cx| cx.notify()),
             ],
             store,
+            new_pin,
+            repeat_pin,
+            pin_problem: None,
+            setting_pin: Task::ready(()),
+            busy: false,
         }
+    }
+
+    fn set_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new = self.new_pin.read(cx).value().to_string();
+        let repeated = self.repeat_pin.read(cx).value().to_string();
+        if self.busy || new.is_empty() {
+            return;
+        }
+        self.pin_problem = if new.chars().count() < MIN_LENGTH {
+            Some(format!("A PIN has at least {MIN_LENGTH} characters.").into())
+        } else if new != repeated {
+            Some("The PINs don't match.".into())
+        } else {
+            None
+        };
+        if self.pin_problem.is_some() {
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let setting = pin::set(Secret::new(new), cx);
+        self.setting_pin = cx.spawn_in(window, async move |this, cx| {
+            let result = setting.await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => {
+                        for input in [&this.new_pin, &this.repeat_pin] {
+                            input.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                    }
+                    Err(error) => {
+                        this.pin_problem = Some(backend::describe(&error).into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    fn render_pin(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !pin::available(cx) {
+            return None;
+        }
+        let title = "Unlock with a PIN";
+        if pin::is_set(cx) {
+            let count = pin::count(cx);
+            let unlocks = match count {
+                0 => "It unlocks no account yet.".to_string(),
+                1 => "It unlocks 1 account.".to_string(),
+                count => format!("It unlocks {count} accounts."),
+            };
+            return Some(
+                card()
+                    .row(setting_row(
+                        title,
+                        Some(
+                            format!(
+                                "{unlocks} An account unlocked with its password joins it. \
+                                 Five wrong PINs remove it."
+                            )
+                            .into(),
+                        ),
+                        button("remove-pin")
+                            .label("Remove PIN")
+                            .size(px(26.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Err(error) = pin::remove(cx) {
+                                    alerts::toast(backend::describe(&error), window, cx);
+                                }
+                                this.pin_problem = None;
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        let fields = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(13.))
+            .py(px(10.))
+            .child(text_field("new-pin", &self.new_pin, "New PIN"))
+            .child(text_field("repeat-pin", &self.repeat_pin, "Repeat PIN"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        button("set-pin")
+                            .label("Set PIN")
+                            .style(ButtonStyle::Primary)
+                            .busy(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.set_pin(window, cx))),
+                    )
+                    .children(
+                        self.pin_problem
+                            .clone()
+                            .map(|problem| field_error(problem, cx)),
+                    ),
+            );
+        Some(
+            card()
+                .row(setting_row(
+                    title,
+                    Some(
+                        format!(
+                            "One PIN for the accounts unlocked now, in place of their master \
+                             passwords, also after a restart. At least {MIN_LENGTH} characters."
+                        )
+                        .into(),
+                    ),
+                    div(),
+                    cx,
+                ))
+                .row(fields)
+                .into_any_element(),
+        )
     }
 
     fn render_account(&self, account: &Account, cx: &mut Context<Self>) -> AnyElement {
@@ -133,15 +292,22 @@ impl Render for AccountsPage {
             .iter()
             .map(|account| self.render_account(account, cx))
             .collect();
-        div().flex().flex_col().gap(px(12.)).children(cards).child(
-            div().flex().child(
-                button("add-account")
-                    .label("Add Account…")
-                    .icon(IconName::Plus)
-                    .style(ButtonStyle::Normal)
-                    .on_click(|_, _, cx| add_account(cx)),
-            ),
-        )
+        let pin = self.render_pin(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .children(cards)
+            .child(
+                div().flex().child(
+                    button("add-account")
+                        .label("Add Account…")
+                        .icon(IconName::Plus)
+                        .style(ButtonStyle::Normal)
+                        .on_click(|_, _, cx| add_account(cx)),
+                ),
+            )
+            .children(pin)
     }
 }
 
