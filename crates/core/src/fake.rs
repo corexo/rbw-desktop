@@ -16,8 +16,8 @@ use rand::seq::IndexedRandom as _;
 use crate::{
     Account, AccountId, AccountSettings, Backend, CommandLineTool, Error, Folder, FolderId,
     GeneratorOptions, Item, ItemContent, ItemData, ItemId, ItemSummary, LockState, LoginCode,
-    OtherRbw, Preferences, Result, Secret, Server, SshAgentStatus, SshKeySummary, SshService,
-    SshUses, ToolState, TwoStepMethod, VerificationCode, WebsiteIcon, icon, ssh,
+    OtherRbw, Passkey, Preferences, Result, Secret, Server, SshAgentStatus, SshKeySummary,
+    SshService, SshUses, ToolState, TwoStepMethod, VerificationCode, WebsiteIcon, icon, ssh,
 };
 
 /// A call to the backend, to make that one fail or wait.
@@ -33,6 +33,8 @@ pub enum Operation {
     Unlock,
     UnlockWithTouchId,
     Lock,
+    NewSession,
+    UnlockWithSession,
     Sync,
     Items,
     Item,
@@ -94,6 +96,8 @@ struct FakeAccount {
     touch_id_ready: bool,
     // set once register_device took the API key
     registered: bool,
+    // the session that unlocks it again, as rbw-agent keeps
+    session: Option<String>,
     last_use: Instant,
     last_sync: Option<SystemTime>,
     settings: AccountSettings,
@@ -391,6 +395,7 @@ impl FakeAccount {
             state: LockState::Locked,
             touch_id_ready: false,
             registered: true,
+            session: None,
             last_use: Instant::now(),
             last_sync: Some(SystemTime::now() - Duration::from_secs(600)),
             settings: AccountSettings {
@@ -554,6 +559,10 @@ fn summary(item: &Item, modified: SystemTime) -> ItemSummary {
         ItemContent::Identity(identity) => (Some(identity.full_name()), vec![], false),
         ItemContent::SshKey(key) => (ssh::key_subtitle(&key.public_key), vec![], false),
     };
+    let passkeys = match &item.data.content {
+        ItemContent::Login(login) => login.passkeys.as_deref().unwrap_or_default(),
+        _ => &[],
+    };
     ItemSummary {
         id: item.id.clone(),
         kind: item.kind(),
@@ -567,11 +576,22 @@ fn summary(item: &Item, modified: SystemTime) -> ItemSummary {
         editable: item.editable,
         reprompt: item.reprompt,
         modified: Some(modified),
+        passkeys: passkeys
+            .iter()
+            .map(|passkey| Passkey {
+                private_key: Secret::default(),
+                ..passkey.clone()
+            })
+            .collect(),
     }
 }
 
-// Saves what the real backend derives from a private key.
+// Saves what the real backend derives from a private key, and reads a
+// login's passkeys as it does: none, not unknown.
 fn complete(mut data: ItemData) -> ItemData {
+    if let ItemContent::Login(login) = &mut data.content {
+        login.passkeys.get_or_insert_default();
+    }
     if let ItemContent::SshKey(key) = &mut data.content
         && key.public_key.is_empty()
     {
@@ -712,6 +732,7 @@ impl Backend for FakeBackend {
             state: LockState::SignedOut,
             touch_id_ready: false,
             registered: false,
+            session: None,
             last_use: Instant::now(),
             last_sync: None,
             settings: AccountSettings {
@@ -804,6 +825,39 @@ impl Backend for FakeBackend {
     fn lock(&self, account: &AccountId) -> Result<()> {
         let mut state = self.call(Operation::Lock)?;
         let account = state.account_mut(account)?;
+        account.session = None;
+        if account.state == LockState::Unlocked {
+            account.lock();
+        }
+        Ok(())
+    }
+
+    fn new_session(&self, account: &AccountId) -> Result<Secret> {
+        let mut state = self.call(Operation::NewSession)?;
+        let account = state.unlocked(account)?;
+        let session = format!("session-{}-{}", account.id.profile(), rand::random::<u64>());
+        account.session = Some(session.clone());
+        Ok(Secret::new(session))
+    }
+
+    fn unlock_with_session(&self, account: &AccountId, session: &Secret) -> Result<()> {
+        let mut state = self.call(Operation::UnlockWithSession)?;
+        let account = state.account_mut(account)?;
+        match account.state {
+            LockState::SignedOut => Err(Error::NotSignedIn),
+            LockState::Unlocked => Ok(()),
+            LockState::Locked if account.session.as_deref() == Some(session.expose()) => {
+                account.state = LockState::Unlocked;
+                account.last_use = Instant::now();
+                Ok(())
+            }
+            LockState::Locked => Err(Error::SessionInvalid),
+        }
+    }
+
+    fn lock_keeping_session(&self, account: &AccountId) -> Result<()> {
+        let mut state = self.call(Operation::Lock)?;
+        let account = state.account_mut(account)?;
         if account.state == LockState::Unlocked {
             account.lock();
         }
@@ -872,7 +926,14 @@ impl Backend for FakeBackend {
         if item.kind() != data.content.kind() {
             return Err(Error::InvalidItem("an item's kind can't change".into()));
         }
-        item.data = complete(data.clone());
+        let mut data = data.clone();
+        if let (ItemContent::Login(old), ItemContent::Login(new)) =
+            (&mut item.data.content, &mut data.content)
+            && new.passkeys.is_none()
+        {
+            new.passkeys = old.passkeys.take();
+        }
+        item.data = complete(data);
         let id = item.id.clone();
         account.modified.insert(id.clone(), SystemTime::now());
         let modified = account.modified(&id);
@@ -1338,6 +1399,7 @@ mod tests {
         data.content = ItemContent::Login(Login {
             username: "me".into(),
             password: "pw".into(),
+            passkeys: Some(vec![]),
             ..Login::default()
         });
         let created = fake.create_item(&id, &data).unwrap();

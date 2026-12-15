@@ -19,6 +19,7 @@ mod icons;
 mod instance;
 mod lock;
 mod panel;
+mod pin;
 mod preferences;
 mod recent;
 mod reprompt;
@@ -178,6 +179,7 @@ pub fn start(backend: Arc<dyn Backend>, cx: &mut App) {
     preferences::init(cx);
     vault_cache::init(cx);
     accounts::init(cx);
+    pin::init(cx);
     tray::init(cx);
 }
 

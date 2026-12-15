@@ -48,8 +48,10 @@ find a password, copy it and save a new one without reading anything.
 * Adding an account: choose bitwarden.com, bitwarden.eu or a self-hosted
   server, then email, master password, and a two-step or new-device code
   when the server asks for one.
-* Several accounts side by side, each locked or unlocked on its own. Switch
-  from the bottom of the sidebar. Sign out removes the account from this
+* Several accounts side by side, each locked or unlocked on its own. With
+  more than one, all are in view at the top of the sidebar, on the lock
+  screen and in the menu bar panel, with a lock on those that are locked;
+  a click or Ctrl+1 to Ctrl+9 (⌘ on a Mac) switches. Sign out removes the account from this
   computer.
 
 ### Locking
@@ -60,6 +62,15 @@ find a password, copy it and save a new one without reading anything.
   right after Lock was chosen in the window, and not again after a cancel,
   until the window comes back to the front. Its button stays, filled, and
   Return with the password field empty asks for it too.
+* A PIN, set under Settings, Accounts, unlocks every account it was set
+  for at once, from the lock screen, also after a restart; "Use Master
+  Password" there switches back. It keeps each account's rbw session key,
+  sealed with a key that Argon2id of the PIN and a secret of this
+  computer's account open (DPAPI on Windows, the login keychain on macOS,
+  a private file on Linux).
+  An account unlocked with its password while the app runs joins it, one
+  signed out of or whose password changed drops out, and five wrong PINs in
+  a row remove it. Accounts it unlocks lock with `rbw lock --keep-session`.
 * Lock from the sidebar, the menu bar item, the app menu, and automatically
   after the timeout the account is configured with.
 
@@ -181,8 +192,10 @@ find a password, copy it and save a new one without reading anything.
   `browser/zen`, loaded by hand: no store listing, no Chromium yet.
 * Windows is a preview from CI, on a fork of rbw-ng until its Windows port is
   merged there: no installer or command line tool yet.
-* Attachments, Sends, passkeys and organization administration are out of
-  scope until rbw-ng supports them.
+* Attachments, Sends and organization administration are out of scope until
+  rbw-ng supports them.
+* Passkeys only in the browser, through the extension: the app's windows
+  neither show nor remove them.
 
 ## How it relates to rbw-ng
 

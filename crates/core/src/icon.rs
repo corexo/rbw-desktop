@@ -296,6 +296,7 @@ mod tests {
             editable: true,
             reprompt: false,
             modified: None,
+            passkeys: vec![],
         }
     }
 
