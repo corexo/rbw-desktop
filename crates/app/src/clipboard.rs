@@ -46,7 +46,7 @@ pub fn copy_text(text: &str, cx: &mut App) {
 /// locks or signs out.
 pub fn copy_secret(value: &Secret, account: Option<&AccountId>, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(value.expose().to_string()));
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     macos::conceal();
     let clipboard = cx.global_mut::<Clipboard>();
     let turn = clipboard.pending.copied(value, account);
@@ -58,6 +58,11 @@ pub fn copy_secret(value: &Secret, account: Option<&AccountId>, cx: &mut App) {
         cx.update(|cx| clear(Reason::Expired(turn), cx));
     })
     .detach();
+}
+
+#[cfg(all(test, feature = "headless-tests"))]
+pub(crate) fn copy_count(cx: &App) -> u64 {
+    cx.global::<Clipboard>().pending.turns
 }
 
 /// The account locked or signed out: a secret copied from it goes.
@@ -186,7 +191,7 @@ impl Pending {
 /// Marks what is on the pasteboard as a secret, by the markers of
 /// nspasteboard.org: clipboard managers don't record it, and it doesn't go
 /// to the person's other devices.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 mod macos {
     use objc2_app_kit::NSPasteboard;
     use objc2_foundation::{NSData, NSString};

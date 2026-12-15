@@ -1,6 +1,7 @@
 //! The vault window: sidebar, item list and the selected item.
 
 mod across;
+mod across_code;
 mod context_menu;
 mod detail;
 mod editor;
@@ -16,6 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use gpui::base::input::{InputEvent, InputState};
+use gpui::prelude::FluentBuilder as _;
+
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, DragMoveEvent, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
@@ -92,6 +95,12 @@ const OTHER_CHOICES_ROWS: usize = 200;
 struct ListDivider;
 
 pub fn init(cx: &mut App) {
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        ClearSearch,
+        Some("AccountSearch"),
+    )]);
     cx.bind_keys([
         KeyBinding::new(secondary!("n"), NewItem, Some(CONTEXT)),
         KeyBinding::new(secondary!("e"), EditItem, Some(CONTEXT)),
@@ -432,6 +441,7 @@ pub struct VaultView {
     drew: std::ops::Range<usize>,
     selected: Option<ItemId>,
     pending_reveal: PendingReveal,
+    pub(super) restricted_open: Option<ItemId>,
     /// The selection's row among `visible`, kept with them.
     selected_index: Option<usize>,
     /// Where the selection's highlight is drawn, in rows, as it slides.
@@ -498,6 +508,11 @@ impl VaultView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        cx.on_release(|this, cx| {
+            this.discard_across(cx);
+        })
+        .detach();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         cx.subscribe_in(
             &search,
@@ -505,7 +520,7 @@ impl VaultView {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.query_changed(cx),
                 InputEvent::PressEnter { .. } if this.across.is_some() => {
-                    this.open_selected_across(cx)
+                    this.open_selected_across(window, cx)
                 }
                 InputEvent::PressEnter { .. } => {
                     window.focus(&this.list_focus, cx);
@@ -545,6 +560,7 @@ impl VaultView {
             drew: 0..0,
             selected: None,
             pending_reveal: PendingReveal::default(),
+            restricted_open: None,
             selected_index: None,
             highlight_at: None,
             highlight_jumps: false,
@@ -621,6 +637,23 @@ impl VaultView {
         &self.account.id
     }
 
+    #[cfg(all(test, feature = "headless-tests"))]
+    pub(crate) fn in_account_search(&self) -> bool {
+        self.across.is_some()
+    }
+
+    pub(crate) fn restrict_open(&mut self, item: ItemId) {
+        self.restricted_open = Some(item);
+    }
+
+    pub(crate) fn owns_profile(&self, account: &Account) -> bool {
+        crate::accounts::same_unlocked_profile(&self.account, account)
+    }
+
+    pub(crate) fn owner_is_unlocked(&self, cx: &App) -> bool {
+        crate::accounts::is_unlocked_profile(&self.account, cx)
+    }
+
     fn account_id(&self) -> AccountId {
         self.account.id.clone()
     }
@@ -638,6 +671,9 @@ impl VaultView {
         }
         let synced = account.last_sync != self.last_sync;
         self.last_sync = account.last_sync;
+        if let Some(across) = &mut self.across {
+            across.accounts_changed(&self.accounts, &accounts);
+        }
         self.account = account;
         self.accounts = accounts;
         if synced {
@@ -661,7 +697,7 @@ impl VaultView {
     /// exists. The first time, the icons of the first rows come with them.
     /// What a search looks through, what the vault holds and the icons to
     /// read ahead are worked out with them, off the main thread.
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         if self.across.is_some() {
             self.load_across(cx);
         }
@@ -695,6 +731,9 @@ impl VaultView {
                 })
             },
             |this, result, cx| {
+                if !this.owner_is_unlocked(cx) {
+                    return;
+                }
                 match result {
                     Ok(loaded) => {
                         if let Some(icons) = loaded.icons {
@@ -872,7 +911,7 @@ impl VaultView {
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        if self.across.take().is_some() || self.filter != filter {
+        if self.discard_across(cx) || self.filter != filter {
             self.filter = filter;
             self.refilter(cx);
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -903,6 +942,9 @@ impl VaultView {
     /// Selects an item; `by_pointer` when it was clicked, which counts as
     /// using it.
     fn select_by(&mut self, item: Option<ItemId>, by_pointer: bool, cx: &mut Context<Self>) {
+        if self.restricted_open != item {
+            self.restricted_open = None;
+        }
         self.pending_reveal.selection_changed(item.as_ref());
         if by_pointer && let Some(item) = &item {
             recent::used(&self.account.id, item, cx);
@@ -983,6 +1025,7 @@ impl VaultView {
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
         if self.across.is_some() {
+            self.cancel_across_code();
             self.filter_across(cx);
         } else {
             self.refilter(cx);
@@ -992,6 +1035,12 @@ impl VaultView {
     /// Escape: empties the search, showing every item again with the
     /// selection kept; with nothing to clear, the list takes the keyboard.
     fn clear_search(&mut self, _: &ClearSearch, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        if self.autofill_active() {
+            self.dismiss_autofill(cx);
+            self.find(&Find, window, cx);
+            return;
+        }
         if self.query(cx).is_empty() {
             self.leave_across(cx);
             window.focus(&self.list_focus, cx);
@@ -1091,7 +1140,8 @@ impl VaultView {
     /// sidebar and the list's menu showed, and whether the items have
     /// arrived yet or not.
     pub(crate) fn reveal(&mut self, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
-        self.across = None;
+        self.restricted_open = None;
+        self.discard_across(cx);
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.filter = Filter::All;
@@ -1137,7 +1187,10 @@ impl VaultView {
         if self.locking {
             return;
         }
+        self.cancel_across_code();
         self.locking = true;
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        self.dismiss_autofill(cx);
         let account = self.account_id();
         let locked = account.clone();
         self.lock_task = backend::request(cx, crate::pin::lock(account, cx), |this, result, cx| {
@@ -1416,6 +1469,11 @@ impl Render for VaultView {
                 .child(
                     div()
                         .key_context(CONTEXT)
+                        .when(
+                            self.selected_across_row()
+                                .is_some_and(|row| row.item.summary.has_code),
+                            |this| this.on_action(cx.listener(Self::copy_selected_across_code)),
+                        )
                         .on_action(cx.listener(Self::find))
                         .on_action(cx.listener(Self::clear_search))
                         .on_action(cx.listener(Self::sync))

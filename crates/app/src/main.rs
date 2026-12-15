@@ -3,6 +3,8 @@
 
 mod accounts;
 mod alerts;
+#[cfg(all(target_os = "macos", feature = "native-autofill"))]
+mod autofill;
 #[cfg(windows)]
 mod autostart;
 mod backend;
@@ -181,6 +183,10 @@ pub fn start(backend: Arc<dyn Backend>, cx: &mut App) {
     accounts::init(cx);
     pin::init(cx);
     tray::init(cx);
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    if demo::words().is_none() {
+        autofill::init(cx);
+    }
 }
 
 fn menus() -> Vec<Menu> {

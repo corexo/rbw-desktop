@@ -108,7 +108,12 @@ impl VaultView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sheet.is_open() || !backend::supports_account_copy(cx) || !available(&owner, cx) {
+        if self.sheet.is_open()
+            || self.locking
+            || self.autofill_active()
+            || !backend::supports_account_copy(cx)
+            || !available(&owner, cx)
+        {
             return;
         }
         let accounts = Accounts::global(cx).read(cx).list().to_vec();

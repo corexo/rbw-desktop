@@ -180,8 +180,7 @@ impl VaultView {
             )
             .track(&track)
             .on_click(cx.listener(|this, _, window, cx| {
-                this.load_across(cx);
-                this.find(&super::Find, window, cx);
+                this.show_across(window, cx);
             }))
             .into_any_element(),
         );
@@ -208,7 +207,7 @@ impl VaultView {
         for (index, folder) in self.folders.iter().enumerate() {
             let filter = Filter::Folder(folder.id.clone());
             let entry = row(IconName::Folder, folder.name.clone().into(), filter, cx);
-            if crate::backend::supports_account_copy(cx) {
+            if !self.autofill_active() && crate::backend::supports_account_copy(cx) {
                 let owner = self.account.clone();
                 let source = super::transfer::Source::Folder(folder.clone());
                 rows.push(
