@@ -51,9 +51,10 @@ Fastwarden is unofficial. Bitwarden, Inc. doesn't make it or endorse it.
   <img alt="The menu bar item's panel" src="docs/screenshots/macos-panel.png" height="330">
 </p>
 
-It doesn't do attachments, Sends, passkeys or organization administration
-yet, and it doesn't fill in forms in your browser. Keep the Bitwarden
-browser extension for that. There is no Windows version.
+It doesn't do attachments, Sends or organization administration yet. Its
+browser extension for Zen and Firefox, in `browser/zen`, fills in and saves
+logins and passkeys through the app (see docs/DEVELOPMENT.md). Windows has a preview build, without the command
+line tool.
 
 ## Install
 

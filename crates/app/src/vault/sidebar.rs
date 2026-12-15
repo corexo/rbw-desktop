@@ -14,7 +14,7 @@ use rbw_desktop_ui::{
 };
 
 use super::{Filter, Lock, ShowGenerator, VaultView};
-use crate::accounts;
+use crate::accounts::{self, Request};
 use crate::secondary;
 use crate::settings::{About, OpenSettings};
 
@@ -160,7 +160,18 @@ impl VaultView {
             }
         };
 
-        let mut rows = vec![
+        let view = cx.entity().downgrade();
+        let shown = self.across.is_none().then_some(&self.account.id);
+        let switcher = accounts::switcher(&self.accounts, shown, false, cx, move |id, _, cx| {
+            view.update(cx, |_, cx| cx.emit(Request::Show(id.clone())))
+                .ok();
+        });
+        let several = !switcher.is_empty();
+        let mut rows = Vec::new();
+        if several {
+            rows.push(section_label("Accounts", cx).into_any_element());
+        }
+        rows.push(
             nav_row(
                 "all-accounts",
                 IconName::Search,
@@ -173,9 +184,18 @@ impl VaultView {
                 this.find(&super::Find, window, cx);
             }))
             .into_any_element(),
-            row(IconName::Grid, "All Items".into(), Filter::All, cx),
-            row(IconName::Star, "Favorites".into(), Filter::Favorites, cx),
-        ];
+        );
+        rows.extend(switcher);
+        if several {
+            rows.push(section_label("Items", cx).into_any_element());
+        }
+        rows.push(row(IconName::Grid, "All Items".into(), Filter::All, cx));
+        rows.push(row(
+            IconName::Star,
+            "Favorites".into(),
+            Filter::Favorites,
+            cx,
+        ));
         if !kinds.is_empty() {
             rows.push(section_label("Types", cx).into_any_element());
         }

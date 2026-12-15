@@ -9,7 +9,7 @@
 rust_const() { sed -n "s/^pub const $1: &str = \"\(.*\)\";\$/\1/p" "$root/$2"; }
 app_id=$(rust_const APP_ID crates/core/src/lib.rs)
 app_name=$(rust_const APP_NAME crates/core/src/lib.rs)
-required_rbw=$(rust_const REQUIRED_RBW crates/core/src/rbw.rs)
+required_rbw=$(rust_const REQUIRED_RBW crates/core/src/lib.rs)
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -1)
 [[ -n $app_id && -n $app_name && -n $required_rbw && -n $version ]] || {
 	echo "can't read the app's id, name, version or REQUIRED_RBW" >&2
@@ -76,7 +76,7 @@ https://github.com/TimotheFCN/rbw-desktop
 $app_name: MIT, in LICENSE.
 
 It bundles rbw and rbw-agent from rbw-ng, built from revision
-$rbw_ng_revision of https://github.com/TimotheFCN/rbw-ng: MIT, in
+$rbw_ng_revision of https://github.com/corexo/rbw-ng: MIT, in
 LICENSE.rbw-ng.
 
 It bundles the Inter font: SIL Open Font License 1.1, in LICENSE.Inter.

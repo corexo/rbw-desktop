@@ -45,6 +45,9 @@ pub(super) const BUNDLED: &str = if cfg!(target_os = "macos") {
     "libexec/rbw-desktop"
 };
 
+/// The program's file name.
+pub(super) const RBW: &str = if cfg!(windows) { "rbw.exe" } else { "rbw" };
+
 pub struct Rbw {
     path: PathBuf,
     /// Whether it is the one bundled with the app.
@@ -67,7 +70,7 @@ impl Rbw {
         let path = std::env::var_os("PATH")
             .and_then(|path| {
                 std::env::split_paths(&path)
-                    .map(|dir| dir.join("rbw"))
+                    .map(|dir| dir.join(RBW))
                     .find(|path| path.is_file())
             })
             .ok_or(Error::RbwNotFound)?;
@@ -159,12 +162,17 @@ impl Rbw {
         limit: Duration,
     ) -> Result<Zeroizing<Vec<u8>>, Failure> {
         let mut command = Command::new(&self.path);
+        // rbw is a console program: without this, Windows opens a console
+        // window for every call
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
         command
             .args(args)
+            // one of ours, if any, not the person's
+            .env_remove("RBW_SESSION")
             .envs(env.iter().copied())
             .env("RBW_NONINTERACTIVE", "1")
             .env("RBW_ERROR_FORMAT", "json")
-            .env_remove("RBW_SESSION")
             // rbw starts the rbw-agent beside it, which must be its own
             .env_remove("RBW_AGENT")
             .stdin(if stdin.is_some() {
@@ -299,7 +307,13 @@ fn bundled() -> Option<PathBuf> {
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .ok()?;
-    Some(exe.parent()?.parent()?.join(BUNDLED).join("rbw")).filter(|path| path.is_file())
+    // the Windows package is one folder, with rbw beside the app
+    let folder = if cfg!(windows) {
+        exe.parent()?.to_path_buf()
+    } else {
+        exe.parent()?.parent()?.join(BUNDLED)
+    };
+    Some(folder.join(RBW)).filter(|path| path.is_file())
 }
 
 /// Whether `rbw` sits where the packages put the app's: in this app, or in
@@ -413,7 +427,8 @@ fn failure(stderr: &str) -> Failure {
 fn error_from(error: JsonError) -> Error {
     match error.code.as_str() {
         "not_logged_in" => Error::NotSignedIn,
-        "locked" | "session_invalid" => Error::Locked,
+        "locked" => Error::Locked,
+        "session_invalid" => Error::SessionInvalid,
         "input_required" => Error::PasswordRequired,
         "incorrect_password" => Error::WrongPassword,
         "two_step_required" => Error::TwoStepRequired {
@@ -551,6 +566,7 @@ mod tests {
         assert!(!transient(&PathBuf::from("/opt/homebrew/bin/rbw")));
     }
 
+    #[cfg(unix)] // runs Unix programs
     #[test]
     fn runs_with_a_timeout_and_reports_a_missing_rbw() {
         let rbw = Rbw::at(PathBuf::from("/nonexistent/rbw"));
@@ -581,6 +597,7 @@ mod tests {
         assert!(read_all(None::<std::io::Empty>).is_empty());
     }
 
+    #[cfg(unix)] // runs Unix programs
     #[test]
     fn asks_the_version_once() {
         let rbw = Rbw::at(PathBuf::from("/bin/echo"));
@@ -590,6 +607,7 @@ mod tests {
         assert_eq!(rbw.version().unwrap().rbw_ng(), None);
     }
 
+    #[cfg(unix)] // runs Unix programs
     #[test]
     fn a_program_left_with_its_pipes_doesnt_hold_up_a_timeout() {
         // the shell ends at the deadline, its child keeps stdout and stderr
@@ -634,6 +652,7 @@ mod tests {
         assert_eq!(&output[..], b"hi\n");
     }
 
+    #[cfg(unix)] // runs Unix programs
     #[test]
     fn times_out_while_rbw_doesnt_read_its_input() {
         // more than a pipe holds, to a program that never reads it

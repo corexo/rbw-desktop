@@ -204,7 +204,7 @@ impl SettingsWindow {
             }
             Page::Accounts if self.accounts.is_none() => {
                 let store = self.store(window, cx);
-                self.accounts = Some(cx.new(|cx| AccountsPage::new(store, cx)));
+                self.accounts = Some(cx.new(|cx| AccountsPage::new(store, window, cx)));
             }
             Page::SshAgent if self.ssh.is_none() => {
                 let store = self.store(window, cx);
