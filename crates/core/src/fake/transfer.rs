@@ -160,7 +160,10 @@ impl FakeAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Backend, FakeBackend, ItemData, ItemKind, Operation, Server};
+    use crate::{
+        Backend, FakeBackend, ItemContent, ItemData, ItemKind, Login, Operation, Passkey, Secret,
+        Server,
+    };
 
     fn accounts(backend: &FakeBackend) -> Vec<Account> {
         backend
@@ -398,5 +401,70 @@ mod tests {
             .organization = Some("shared".into());
         assert_eq!(copy(destination), Err(Error::ReadOnly));
         assert!(backend.items(&destination.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn both_modes_preserve_login_passkeys() {
+        for mode in [TransferMode::Copy, TransferMode::Move] {
+            let backend = FakeBackend::new();
+            let accounts = accounts(&backend);
+            let source = &accounts[0];
+            let destination = &accounts[2];
+            let passkey = Passkey {
+                credential_id: "b64.credential-id".into(),
+                key_type: "public-key".into(),
+                key_algorithm: "ECDSA".into(),
+                key_curve: "P-256".into(),
+                private_key: Secret::new("pk-secret"),
+                rp_id: "example.test".into(),
+                user_handle: Some("dXNlcg".into()),
+                user_name: Some("alice@example.test".into()),
+                counter: "1".into(),
+                rp_name: Some("Example".into()),
+                user_display_name: Some("Alice".into()),
+                discoverable: "true".into(),
+                creation_date: "2026-01-01T00:00:00Z".into(),
+            };
+            let mut data = ItemData::new(ItemKind::Login);
+            data.name = "Passkey login".into();
+            data.content = ItemContent::Login(Login {
+                username: "alice@example.test".into(),
+                password: Secret::new("hunter2"),
+                passkeys: Some(vec![passkey.clone()]),
+                ..Login::default()
+            });
+            let entry = backend.create_item(&source.id, &data).unwrap();
+            let snapshot = backend.account(&source.id).unwrap();
+            let mut expected = backend.item(&source.id, &entry.id).unwrap();
+            let saved = backend
+                .transfer_item_between_accounts(mode, &snapshot, &entry.id, destination, None)
+                .unwrap();
+
+            assert_eq!(
+                saved.passkeys,
+                vec![Passkey {
+                    private_key: Secret::default(),
+                    ..passkey.clone()
+                }]
+            );
+            assert!(saved.passkeys[0].private_key.is_empty());
+
+            expected.id = saved.id.clone();
+            expected.data.revision = None;
+            let transferred = backend.item(&destination.id, &saved.id).unwrap();
+            assert_eq!(transferred, expected);
+            let ItemContent::Login(login) = &transferred.data.content else {
+                panic!("expected login item");
+            };
+            assert_eq!(
+                login.passkeys.as_deref(),
+                Some(std::slice::from_ref(&passkey))
+            );
+            assert!(!login.passkeys.as_ref().unwrap()[0].private_key.is_empty());
+            assert_eq!(
+                backend.item(&source.id, &entry.id).is_ok(),
+                mode == TransferMode::Copy
+            );
+        }
     }
 }
