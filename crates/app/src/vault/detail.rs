@@ -635,6 +635,13 @@ impl ItemDetail {
         cx: &mut Context<Self>,
     ) -> Option<Entity<Reprompt>> {
         let id = self.selected_id()?.clone();
+        if self
+            .vault
+            .upgrade()
+            .is_some_and(|vault| vault.read(cx).restricted_open.as_ref() == Some(&id))
+        {
+            return None;
+        }
         let reprompt = match &self.reprompt {
             Some(reprompt) if *reprompt.read(cx).item() == id => reprompt.clone(),
             _ => {
@@ -1278,7 +1285,11 @@ impl ItemDetail {
             Ok(cards) => self.render_cards(cards, known, cx),
             Err(None) => match self.reprompt(window, cx) {
                 Some(reprompt) => return self.render_reprompt(summary, reprompt, icon, cx),
-                None => vec![],
+                None => vec![
+                    div()
+                        .child(super::across::PROTECTED_OPEN_NOTICE)
+                        .into_any_element(),
+                ],
             },
             Err(Some(problem)) => vec![
                 div()
