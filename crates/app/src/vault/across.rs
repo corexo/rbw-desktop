@@ -4,9 +4,9 @@ use gpui::{
     Styled as _, Task, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
-use rbw_desktop_ui::{ActiveTheme as _, chrome, list_row, search_field};
-#[cfg(all(target_os = "macos", feature = "native-autofill"))]
-use rbw_desktop_ui::{ButtonStyle, button};
+use rbw_desktop_ui::{
+    ActiveTheme as _, ButtonStyle, IconName, button, chrome, list_row, search_field,
+};
 
 #[cfg(all(target_os = "macos", feature = "native-autofill"))]
 use std::time::Instant;
@@ -560,12 +560,40 @@ impl VaultView {
                             let code = (item.has_code && !this.autofill_active()).then(|| {
                                 super::across_code::copy_button(row, account, &name, pos, cx)
                             });
+                            let transfer = (!this.autofill_active()
+                                && backend::supports_account_copy(cx)
+                                && item.editable
+                                && item.organization.is_none()
+                                && !item.reprompt)
+                                .then(|| {
+                                    let owner = account.clone();
+                                    let source = super::transfer::Source::Item(
+                                        item.id.clone(),
+                                        item.name.clone(),
+                                    );
+                                    button(("copy-between-accounts", pos))
+                                        .icon(IconName::Copy)
+                                        .style(ButtonStyle::Flat)
+                                        .accessibility_label(format!(
+                                            "Copy or move {} from {} to another account",
+                                            item.name, name
+                                        ))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.choose_transfer_destination(
+                                                owner.clone(),
+                                                source.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        }))
+                                });
                             Some(
                                 div()
                                     .flex()
                                     .items_center()
                                     .child(div().min_w_0().flex_1().child(open))
-                                    .children(code),
+                                    .children(code)
+                                    .children(transfer),
                             )
                         })
                         .collect()

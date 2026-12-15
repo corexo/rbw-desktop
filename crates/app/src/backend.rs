@@ -28,6 +28,11 @@ pub fn init(backend: Arc<dyn Backend>, cx: &mut App) {
     cx.set_global(Shared(backend));
 }
 
+pub(crate) fn supports_account_copy(cx: &App) -> bool {
+    cx.try_global::<Shared>()
+        .is_some_and(|shared| shared.0.supports_account_copy())
+}
+
 /// Whether there is a backend to ask, which there isn't while rbw is
 /// missing.
 pub fn ready(cx: &App) -> bool {
@@ -213,6 +218,8 @@ pub fn describe(error: &Error) -> &'static str {
         Error::Timeout => "rbw is taking too long to answer.",
         Error::RbwNotFound => "rbw isn't installed.",
         Error::RbwTooOld { .. } => "rbw needs updating.",
+        Error::TransferUnavailable => "This backend cannot copy complete records between accounts.",
+        Error::FolderExists => "A folder with this name already exists in the destination account.",
         Error::NotFound => "This item no longer exists.",
         Error::Conflict => "The item changed on another device. Sync, then try again.",
         Error::ReadOnly => "This item can't be changed.",
