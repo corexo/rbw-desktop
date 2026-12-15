@@ -5,10 +5,14 @@
 //! account forgets which sites it had.
 
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
+
+#[cfg(windows)]
+use super::Mode as _;
 
 use super::private_dir;
 use crate::{AccountId, WebsiteIcon};
@@ -67,7 +71,10 @@ impl IconCache {
         } else {
             format!("profile-{}", account.profile())
         };
-        (!name.contains('/')).then(|| self.dir.join(name))
+        // Windows drops the dots and spaces a name ends with, which would
+        // lead into another profile's folder
+        let other = cfg!(windows) && name.ends_with(['.', ' ']);
+        (!name.contains(['/', '\\']) && !other).then(|| self.dir.join(name))
     }
 
     /// The host's icon, `Some(None)` if the account's server had none, or
@@ -227,8 +234,12 @@ mod tests {
         assert_eq!(cache.get(&account, "github.com"), Some(Some(icon)));
         let parent = AccountId::new("..");
         cache.put(&parent, "example.com", None);
+        #[cfg(unix)]
         assert!(dir.join("profile-../example.com.miss").exists());
+        #[cfg(windows)]
+        assert!(cache.folder(&parent).is_none());
         assert!(cache.folder(&AccountId::new("a/b")).is_none());
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;

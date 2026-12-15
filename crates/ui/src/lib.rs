@@ -46,8 +46,8 @@ pub use notice::{Notice, notice};
 pub use pointer::{ListPointer, ListRows, follow_pointer};
 pub use rows::{
     COMPACT_ROW_HEIGHT, Highlight, ListRow, LoadingRows, NavRow, ROW_HEIGHT, SelectionTrack, Tile,
-    TileIcon, app_icon, avatar, list_row, loading_rows, nav_row, section_label, selection_track,
-    tile,
+    TileIcon, account_button, app_icon, avatar, list_row, loading_rows, nav_row, section_label,
+    selection_track, tile,
 };
 pub use scroll::{ScrollArea, scroll_area, scrollbar};
 pub use select::{Select, Selected};
@@ -63,7 +63,7 @@ use gpui::App;
 /// Initializes gpui-base and the theme. Call once, before opening windows.
 pub fn init(cx: &mut App) {
     gpui::base::init(cx);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     platform::load_fonts(cx);
     Theme::init(cx);
     sync_base_theme(cx);

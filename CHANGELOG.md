@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+* A PIN unlocks every account it was set for, in place of their master
+  passwords, also after a restart: set it under Settings, Accounts, with at
+  least six characters. An account unlocked with its password joins it, and
+  five wrong PINs remove it. Its key is sealed with Windows' DPAPI on
+  Windows, in the login keychain on macOS, and with a file only the user can read on Linux. Needs
+  rbw-ng with `rbw lock --keep-session`.
+* With several accounts, all of them show in the sidebar, on the lock screen
+  and in the menu bar panel, locked ones with a lock, and switch with a click
+  or Ctrl+1 to Ctrl+9.
+* A browser extension for Zen and Firefox (`browser/zen`) fills in logins
+  from the app, by its button or Ctrl+Shift+L, and offers to save logins
+  sent from a page. The app registers itself for it at each start; what
+  rbw-agent has unlocked is unlocked in the browser.
+* The extension saves passkeys in the vault and signs in with them, the ones
+  from Bitwarden too, and suggests them where a page asks. The private keys
+  stay in the app, and when a PIN is set it verifies passkey requests.
+* Windows x64 preview: the app runs on real vaults with a native rbw-ng,
+  shipped as one folder with `rbw.exe` and `rbw-agent.exe`, with its icon, the
+  tray item and its panel, a start at sign-in, and one copy at a time. The command line tool
+  stays Unix-only.
+
 ## [0.1.0] - 2026-11-26
 
 Security hardening, faster syncs and polls with rbw-ng 1.19.0, and smoother

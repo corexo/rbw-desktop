@@ -4,6 +4,8 @@
 //!
 //! * `first-run`: no accounts, as on a computer where rbw was never set up;
 //! * `unlocked`: the first demo account unlocked, to start in the vault;
+//! * `family`: a third demo account, a family vault on bitwarden.eu;
+//! * `all-unlocked`: every demo account unlocked, to use them together;
 //! * `signed-out`: a third account that is signed out;
 //! * `touch-id`: Touch ID ready to unlock the first account, a finger
 //!   taking a second and a half on the sensor; `touch-id-cancel`: the
@@ -91,10 +93,18 @@ pub fn backend(demo: &str) -> Result<FakeBackend> {
     {
         log::error!("the demo's SSH agent wasn't removed");
     }
+    if wants("family") {
+        fake.add_family_account();
+    }
     if wants("unlocked")
         && let Some(id) = &first
     {
         fake.unlock_now(id);
+    }
+    if wants("all-unlocked") {
+        for account in fake.accounts().unwrap_or_default() {
+            fake.unlock_now(&account.id);
+        }
     }
     if wants("signed-out")
         && fake
@@ -137,7 +147,7 @@ pub fn backend(demo: &str) -> Result<FakeBackend> {
     if wants("slow") {
         fake.set_latency(Duration::from_secs(2));
     }
-    if wants("ssh-unsupported") {
+    if cfg!(windows) || wants("ssh-unsupported") {
         fake.set_ssh_supported(false);
     }
     if wants("ssh-elsewhere") {

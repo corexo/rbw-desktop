@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Renders the app icon at every size the packages use: the PNGs of the
-Linux icon theme in hicolor/ and macOS's AppIcon.icns, from icon.svg and, up
+Linux icon theme in hicolor/, macOS's AppIcon.icns and Windows's
+fastwarden.ico, from icon.svg and, up
 to 32 pixels, icon-small.svg. Needs rsvg-convert (librsvg). Run it after
 changing either drawing and commit what it writes; the packages take the
 scalable icon straight from icon.svg.
@@ -16,6 +17,7 @@ import tempfile
 APP_ID = "io.github.timothefcn.RbwDesktop"
 HERE = pathlib.Path(__file__).resolve().parent
 LINUX_SIZES = [16, 24, 32, 48, 64, 128, 256, 512]
+ICO_SIZES = [16, 24, 32, 48, 64, 256]
 # The PNG entries of an .icns, by type and side in pixels: each point size
 # at 1x and at 2x (the types iconutil writes).
 ICNS = [
@@ -43,11 +45,25 @@ def icns(entries: list[tuple[bytes, bytes]]) -> bytes:
     return b"icns" + struct.pack(">I", 8 + len(body)) + body
 
 
+def ico(pngs: list[tuple[int, bytes]]) -> bytes:
+    """An .ico file: a header, an entry for each PNG, then the PNGs."""
+    out = struct.pack("<HHH", 0, 1, len(pngs))
+    offset = len(out) + 16 * len(pngs)
+    for side, data in pngs:
+        out += struct.pack("<BBBBHHII", side % 256, side % 256, 0, 0, 1, 32, len(data), offset)
+        offset += len(data)
+    return out + b"".join(data for _, data in pngs)
+
+
 def main() -> None:
     for side in LINUX_SIZES:
         out = HERE / "hicolor" / f"{side}x{side}" / "apps" / f"{APP_ID}.png"
         out.parent.mkdir(parents=True, exist_ok=True)
         render(side, out)
+    (HERE / "fastwarden.ico").write_bytes(ico([
+        (side, (HERE / "hicolor" / f"{side}x{side}" / "apps" / f"{APP_ID}.png").read_bytes())
+        for side in ICO_SIZES
+    ]))
     with tempfile.TemporaryDirectory() as scratch:
         pngs = {side: render(side, pathlib.Path(scratch) / f"{side}.png")
                 for side in sorted({side for _, side in ICNS})}

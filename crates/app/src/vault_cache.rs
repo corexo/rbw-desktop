@@ -69,6 +69,16 @@ impl VaultCache {
         }
     }
 
+    /// Puts the item first among those used last, as the backend records
+    /// it meanwhile: a view opened next lists it at once.
+    pub fn used(&mut self, account: &AccountId, item: &ItemId, cx: &mut Context<Self>) {
+        if let Some(snapshot) = self.accounts.get_mut(account) {
+            snapshot.recent.retain(|known| known != item);
+            snapshot.recent.insert(0, item.clone());
+            cx.notify();
+        }
+    }
+
     /// Forgets what was kept of the account, as when it locks.
     pub fn clear_account(&mut self, account: &AccountId, cx: &mut Context<Self>) {
         if self.accounts.remove(account).is_some() {
@@ -119,6 +129,13 @@ pub fn put(account: AccountId, snapshot: VaultSnapshot, cx: &mut App) {
 pub fn invalidate(account: &AccountId, cx: &mut App) {
     if let Some(cache) = VaultCache::global(cx) {
         cache.update(cx, |cache, cx| cache.invalidate(account, cx));
+    }
+}
+
+/// [`VaultCache::used`] from anywhere.
+pub fn used(account: &AccountId, item: &ItemId, cx: &mut App) {
+    if let Some(cache) = VaultCache::global(cx) {
+        cache.update(cx, |cache, cx| cache.used(account, item, cx));
     }
 }
 
