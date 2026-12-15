@@ -50,9 +50,9 @@ pub struct GeneralPage {
     tool_problem: Option<&'static str>,
     other_rbw: Option<OtherRbw>,
     tool_task: Task<()>,
-    /// Whether the app starts as the user signs in.
+    /// Whether the app is registered for sign-in; unknown if reading failed.
     #[cfg(windows)]
-    autostart: bool,
+    autostart: Option<bool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -99,8 +99,12 @@ impl GeneralPage {
             other_rbw: None,
             tool_task: Task::ready(()),
             #[cfg(windows)]
-            // the demo leaves the real start at sign-in alone
-            autostart: crate::demo::words().is_none() && crate::autostart::enabled(),
+            // The demo leaves the real start at sign-in alone.
+            autostart: if crate::demo::words().is_some() {
+                Some(false)
+            } else {
+                crate::autostart::enabled().ok()
+            },
             _subscriptions: subscriptions,
         };
         this.follow_store(cx);
@@ -396,11 +400,20 @@ impl Render for GeneralPage {
                 ),
                 #[cfg(windows)]
                 setting_row(
-                    "Start when you sign in",
-                    Some("In the tray, without a window.".into()),
-                    switch("autostart", self.autostart, "Start when you sign in").on_change({
+                    "Start Fastwarden when I sign in to Windows",
+                    Some(if self.autostart.is_some() {
+                        "For your Windows account only. Does not unlock your vault.".into()
+                    } else {
+                        "Could not read the Windows startup setting.".into()
+                    }),
+                    switch(
+                        "autostart",
+                        self.autostart.unwrap_or(false),
+                        "Start Fastwarden when I sign in to Windows",
+                    )
+                    .on_change({
                         let page = cx.entity();
-                        move |on, _, cx| {
+                        move |on, window, cx| {
                             page.update(cx, |page, cx| {
                                 let set = if crate::demo::words().is_some() {
                                     Ok(())
@@ -408,8 +421,16 @@ impl Render for GeneralPage {
                                     crate::autostart::set(on)
                                 };
                                 match set {
-                                    Ok(()) => page.autostart = on,
-                                    Err(error) => log::warn!("starting at sign-in: {error}"),
+                                    Ok(()) => page.autostart = Some(on),
+                                    Err(error) => {
+                                        log::warn!("starting at sign-in: {error}");
+                                        page.autostart = crate::autostart::enabled().ok();
+                                        crate::alerts::toast(
+                                            "Could not change the Windows startup setting.",
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                 }
                                 cx.notify();
                             });
