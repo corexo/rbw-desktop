@@ -12,6 +12,8 @@ publish = false
 headless-tests = ["gpui/test-support"]
 # Prints how long each window takes to draw, for tools/perf.
 frame-stats = ["gpui/profiler"]
+# Experimental read-only preview of native macOS password fields.
+native-autofill = ["dep:core-foundation", "dep:objc2"]
 
 [dependencies]
 env_logger = "0.11"
@@ -36,6 +38,8 @@ zeroize = "1.8.2"
 ksni = { version = "0.3.7", default-features = false, features = ["async-io"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", optional = true }
+objc2 = { version = "0.6", optional = true }
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3"
 
