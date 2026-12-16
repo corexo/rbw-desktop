@@ -60,9 +60,26 @@ if ! timeout 30 xdotool search --sync --onlyvisible --name '^Vault$' >/dev/null;
 fi
 EOF
 
+# Pulls the first reachable image from a list of mirrors and prints its name.
+pull_image() {
+	local candidate
+	for candidate in "$@"; do
+		if docker image inspect "$candidate" >/dev/null 2>&1 || docker pull -q "$candidate" >/dev/null; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+	done
+	return 1
+}
+
 # Runs a check in a container of an image, after the commands that install.
 in_container() {
-	local name=$1 image=$2 install=$3 prefix=$4 container
+	local name=$1 install=$2 prefix=$3 container image
+	shift 3
+	if ! image=$(pull_image "$@"); then
+		echo "FAIL $name (no image mirror succeeded)" >&2
+		return 1
+	fi
 	container=rbw-desktop-check-$$-$name
 	containers+=("$container")
 	if docker run --rm --name "$container" -v "$packages:/packages:ro" -v "$work:/check:ro" \
@@ -76,16 +93,25 @@ in_container() {
 }
 
 failed=0
-in_container ubuntu-24.04 "${UBUNTU_IMAGE:-public.ecr.aws/ubuntu/ubuntu:24.04}" \
+in_container ubuntu-24.04 \
 	"apt-get update && apt-get install -y --no-install-recommends /packages/$deb xvfb xdotool mesa-vulkan-drivers" \
-	/usr || failed=1
-in_container debian-13 "${DEBIAN_IMAGE:-public.ecr.aws/debian/debian:13}" \
+	/usr \
+	"${UBUNTU_IMAGE:-mirror.gcr.io/library/ubuntu:24.04}" \
+	public.ecr.aws/ubuntu/ubuntu:24.04 \
+	ubuntu:24.04 || failed=1
+in_container debian-13 \
 	"apt-get update && apt-get install -y --no-install-recommends /packages/$deb xvfb xdotool mesa-vulkan-drivers" \
-	/usr || failed=1
+	/usr \
+	"${DEBIAN_IMAGE:-mirror.gcr.io/library/debian:13}" \
+	public.ecr.aws/debian/debian:13 \
+	debian:13 || failed=1
 # On Fedora, the tarball, and only the libraries a Fedora desktop has: what
 # the app needs beyond them would fail ldd.
-in_container fedora-43 "${FEDORA_IMAGE:-quay.io/fedora/fedora:43}" \
+in_container fedora-43 \
 	"dnf install -y --setopt=install_weak_deps=False tar xz xorg-x11-server-Xvfb xdotool \
 		mesa-vulkan-drivers vulkan-loader libwayland-client libxkbcommon-x11 libxcb && tar -xJf /packages/$tarball -C /opt" \
-	"/opt/${tarball%.tar.xz}" || failed=1
+	"/opt/${tarball%.tar.xz}" \
+	"${FEDORA_IMAGE:-quay.io/fedora/fedora:43}" \
+	mirror.gcr.io/library/fedora:43 \
+	fedora:43 || failed=1
 ((failed == 0))
