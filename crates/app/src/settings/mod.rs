@@ -422,3 +422,95 @@ fn note(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
         .line_height(gpui::relative(1.4))
         .child(text.into())
 }
+
+#[cfg(all(test, feature = "headless-tests"))]
+mod headless_tests {
+    use super::*;
+    use crate::accounts::Accounts;
+    use rbw_desktop_core::{AccountId, Backend, FakeBackend};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn wait_until(cx: &mut gpui::VisualTestContext, mut ready: impl FnMut(&mut App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if cx.update(|_, cx| ready(cx)) {
+                cx.run_until_parked();
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background condition"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn press_keys(cx: &mut gpui::VisualTestContext, keys: &str) {
+        for key in keys.split_whitespace() {
+            let keystroke = cx.update(|_, cx| {
+                gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap()
+            });
+            cx.simulate_event(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(gpui::KeyUpEvent { keystroke });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn accounts_page_keyboard_tab_reaches_first_account_lock_timeout() {
+        let fake = Arc::new(FakeBackend::new());
+        let ids: Vec<AccountId> = fake.accounts().unwrap().into_iter().map(|a| a.id).collect();
+        for id in &ids {
+            fake.unlock_now(id);
+        }
+
+        let mut test = gpui::TestAppContext::single();
+        test.update(|cx| {
+            rbw_desktop_ui::init(cx);
+            crate::backend::init(fake.clone(), cx);
+            crate::clipboard::init(cx);
+            crate::icons::init(cx);
+            crate::preferences::init(cx);
+            crate::vault_cache::init(cx);
+            crate::accounts::init(cx);
+        });
+
+        let mut settings_entity = None;
+        let (_root, cx) = test.add_window_view(|window, cx| {
+            let settings = cx.new(|cx| SettingsWindow::new(Page::General, window, cx));
+            settings_entity = Some(settings.clone());
+            gpui::base::Root::new(settings, window, cx)
+        });
+        let settings = settings_entity.unwrap();
+
+        wait_until(cx, |cx| Accounts::global(cx).read(cx).list().len() == 2);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        press_keys(cx, "tab tab enter");
+        wait_until(cx, |cx| {
+            let settings = settings.read(cx);
+            settings.page == Page::Accounts
+                && settings.store.as_ref().is_some_and(|store| {
+                    let store = store.read(cx);
+                    ids.iter().all(|id| store.get(id).is_some())
+                })
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // From Accounts: SSH Agent, About, then the first account's Move Down
+        // (Move Up is disabled), Sync, Lock, Sign Out, Display name, and Lock after.
+        press_keys(cx, "tab tab tab tab tab tab tab tab enter");
+        press_keys(cx, "down down down enter");
+
+        wait_until(cx, |_| {
+            fake.account_settings(&ids[0]).unwrap().lock_timeout == Duration::from_secs(900)
+        });
+    }
+}

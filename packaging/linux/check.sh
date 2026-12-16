@@ -76,14 +76,15 @@ in_container() {
 }
 
 failed=0
-for image in ubuntu:24.04 debian:13; do
-	in_container "${image/:/-}" "$image" \
-		"apt-get update && apt-get install -y --no-install-recommends /packages/$deb xvfb xdotool mesa-vulkan-drivers" \
-		/usr || failed=1
-done
+in_container ubuntu-24.04 "${UBUNTU_IMAGE:-public.ecr.aws/ubuntu/ubuntu:24.04}" \
+	"apt-get update && apt-get install -y --no-install-recommends /packages/$deb xvfb xdotool mesa-vulkan-drivers" \
+	/usr || failed=1
+in_container debian-13 "${DEBIAN_IMAGE:-public.ecr.aws/debian/debian:13}" \
+	"apt-get update && apt-get install -y --no-install-recommends /packages/$deb xvfb xdotool mesa-vulkan-drivers" \
+	/usr || failed=1
 # On Fedora, the tarball, and only the libraries a Fedora desktop has: what
 # the app needs beyond them would fail ldd.
-in_container fedora-43 fedora:43 \
+in_container fedora-43 "${FEDORA_IMAGE:-quay.io/fedora/fedora:43}" \
 	"dnf install -y --setopt=install_weak_deps=False tar xz xorg-x11-server-Xvfb xdotool \
 		mesa-vulkan-drivers vulkan-loader libwayland-client libxkbcommon-x11 libxcb && tar -xJf /packages/$tarball -C /opt" \
 	"/opt/${tarball%.tar.xz}" || failed=1

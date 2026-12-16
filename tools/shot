@@ -65,7 +65,7 @@ the menu bar panel, opened alone:
 
 settings, in their own window:
   settings           General
-  settings-lock      General, the lock timeout's menu open
+  settings-lock      Accounts, the lock timeout's menu open
   settings-accounts  Accounts
   settings-touch-id  Accounts, with Touch ID to turn on or off
   settings-ssh       SSH Agent, set up and used by ssh
@@ -251,7 +251,7 @@ act() {
 		;;
 	# Tab goes through the pages, then each page's controls.
 	settings) settings_page 0 ;;
-	settings-lock) settings_page 0 && into_page 1 && xdotool key Return ;;
+	settings-lock) settings_page 1 && into_page 6 && xdotool key Return ;;
 	settings-accounts | settings-touch-id) settings_page 1 ;;
 	settings-ssh | ssh-off | ssh-elsewhere | ssh-unsupported) settings_page 2 ;;
 	# The account chooser, then the button.

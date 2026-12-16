@@ -81,7 +81,7 @@ docker run -d --name "$container" -p "127.0.0.1:$port:80" \
 	-e SIGNUPS_ALLOWED=true -e I_REALLY_WANT_VOLATILE_STORAGE=true \
 	-e LOGIN_RATELIMIT_MAX_BURST=1000 -e LOGIN_RATELIMIT_SECONDS=1 \
 	-e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
-	vaultwarden/server:latest >/dev/null
+	"${VAULTWARDEN_IMAGE:-ghcr.io/dani-garcia/vaultwarden:latest}" >/dev/null
 server=http://127.0.0.1:$port
 for try in $(seq 60); do
 	curl -sf "$server/alive" >/dev/null && break
@@ -410,15 +410,16 @@ main=$window
 x11_window '^(Settings|Preferences)$' 10
 sleep 1
 step settings
-# The first account's lock timeout; its menu: 1, 5, then 15 minutes.
-settings_page 0
-keys Tab Tab Tab Tab Return
+# Accounts: the first account's lock timeout; its menu: 1, 5, then 15 minutes.
+# From Accounts in the sidebar: SSH Agent, About, then the first account's
+# Move Down (Move Up is disabled), Sync, Lock, Sign Out, Display name, and Lock after.
+settings_page 1
+step accounts-page
+keys Tab Tab Tab Tab Tab Tab Tab Tab Return
 sleep 0.4
 keys Down Down Down Return
 until_true "query 'j[\"lock_timeout\"]' '' config show | grep -qx 900" || true
 step lock-timeout "query 'j[\"lock_timeout\"]' '' config show | grep -qx 900"
-settings_page 1
-step accounts-page
 settings_page 2
 units=$XDG_CONFIG_HOME/systemd/user
 step ssh-page "[[ ! -e $units/rbw-agent.service ]]"
