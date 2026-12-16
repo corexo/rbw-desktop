@@ -51,6 +51,7 @@ impl Item {
             theme_path: String::new(),
             pixmaps: vec![],
             can_lock: false,
+            can_lock_all: false,
         };
         // Drawing the icon at each size and writing it out take a moment,
         // which the app's windows don't wait for.
@@ -70,10 +71,17 @@ impl Item {
         self.hosted.load(Ordering::Acquire)
     }
 
-    pub fn set_can_lock(&mut self, can_lock: bool, cx: &mut App) {
+    pub fn set_lock_state(&mut self, can_lock: bool, can_lock_all: bool, cx: &mut App) {
         let handle = self.handle.clone();
-        cx.background_spawn(async move { handle.update(|tray| tray.can_lock = can_lock).await })
-            .detach();
+        cx.background_spawn(async move {
+            handle
+                .update(|tray| {
+                    tray.can_lock = can_lock;
+                    tray.can_lock_all = can_lock_all;
+                })
+                .await
+        })
+        .detach();
     }
 
     /// Next to the pointer, on X11. Under Wayland the app is a client of
@@ -121,6 +129,7 @@ struct Tray {
     theme_path: String,
     pixmaps: Vec<ksni::Icon>,
     can_lock: bool,
+    can_lock_all: bool,
 }
 
 impl Tray {
@@ -179,6 +188,13 @@ impl ksni::Tray for Tray {
                 label: "Lock".into(),
                 enabled: self.can_lock,
                 activate: Box::new(|tray: &mut Self| tray.send(Event::Lock)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Lock All".into(),
+                enabled: self.can_lock_all,
+                activate: Box::new(|tray: &mut Self| tray.send(Event::LockAll)),
                 ..Default::default()
             }
             .into(),

@@ -378,7 +378,7 @@ impl Render for LockScreen {
         let shake = motion::shake("lock-password", self.wrong, window, cx);
         let theme = cx.theme();
         let dim = theme.colors.text_secondary;
-        let name = accounts::name(&self.account);
+        let name = accounts::display_name(&self.account, cx);
 
         // The name opens the account menu: other accounts, another to add,
         // or signing out of this one.

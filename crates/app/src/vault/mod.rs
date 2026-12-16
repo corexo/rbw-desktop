@@ -62,6 +62,7 @@ actions!(
         /// Syncs the vault with the server now.
         Sync,
         Lock,
+        LockAll,
         /// Opens the selected item's context menu from the keyboard.
         OpenContextMenu,
         /// Shows the password generator.
@@ -1203,6 +1204,10 @@ impl VaultView {
         );
     }
 
+    fn lock_all(&mut self, _: &LockAll, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(Request::LockAll);
+    }
+
     fn lock(&mut self, _: &Lock, _: &mut Window, cx: &mut Context<Self>) {
         if self.locking {
             return;
@@ -1498,6 +1503,7 @@ impl Render for VaultView {
                         .on_action(cx.listener(Self::clear_search))
                         .on_action(cx.listener(Self::sync))
                         .on_action(cx.listener(Self::lock))
+                        .on_action(cx.listener(Self::lock_all))
                         .on_action(cx.listener(Self::show_generator))
                         .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
                             this.step_across(false, cx)
@@ -1535,6 +1541,7 @@ impl Render for VaultView {
                     .on_action(cx.listener(Self::select_previous))
                     .on_action(cx.listener(Self::sync))
                     .on_action(cx.listener(Self::lock))
+                    .on_action(cx.listener(Self::lock_all))
                     .on_action(cx.listener(Self::open_context_menu_from_keyboard))
                     .on_action(cx.listener(Self::show_generator))
                     .on_action(cx.listener(Self::copy_password))

@@ -1,7 +1,7 @@
 //! Search across unlocked accounts, including the native autofill chooser.
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, ScrollStrategy,
-    Styled as _, Task, UniformListScrollHandle, Window, div, px, uniform_list,
+    AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    ScrollStrategy, Styled as _, Task, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use rbw_desktop_core::{Account, AccountId, ItemId, LockState};
 use rbw_desktop_ui::{
@@ -339,7 +339,7 @@ impl VaultView {
                         account: owner.clone(),
                         item: row.item.summary.id.clone(),
                         name: row.item.summary.name.to_string(),
-                        owner: account_label(owner, &self.accounts),
+                        owner: account_label(owner, &self.accounts, cx),
                     },
                     self.list_focus.clone(),
                     window,
@@ -497,7 +497,7 @@ impl VaultView {
             .accounts
             .iter()
             .map(|account| {
-                let label = account_label(account, &self.accounts);
+                let label = account_label(account, &self.accounts, cx);
                 match account.state {
                     LockState::Locked => format!("{label} (locked)"),
                     LockState::SignedOut => format!("{label} (signed out)"),
@@ -539,7 +539,7 @@ impl VaultView {
                                 .accounts
                                 .iter()
                                 .find(|a| a.id == row.account && a.state == LockState::Unlocked)?;
-                            let name = account_label(account, &this.accounts);
+                            let name = account_label(account, &this.accounts, cx);
                             let item = &row.item.summary;
                             let subtitle = item
                                 .subtitle
@@ -637,12 +637,12 @@ impl VaultView {
     }
 }
 
-pub(super) fn account_label(account: &Account, accounts: &[Account]) -> String {
-    let name = accounts::name(account);
+pub(super) fn account_label(account: &Account, accounts: &[Account], cx: &App) -> String {
+    let name = accounts::display_name(account, cx);
     let server = accounts::server_name(&account.server);
     let ambiguous = accounts.iter().any(|other| {
         other.id != account.id
-            && accounts::name(other) == name
+            && accounts::display_name(other, cx) == name
             && accounts::server_name(&other.server) == server
     });
     if ambiguous {

@@ -1,47 +1,29 @@
-//! General: how long each account stays unlocked without being used, when
-//! a copied secret leaves the clipboard, whether websites' icons show, the
-//! menu bar item, and the command line tool, with what to do about another
-//! rbw that would lock the vault.
+//! General: when a copied secret leaves the clipboard, whether websites'
+//! icons show, the menu bar item, Windows sign-in startup, and the command
+//! line tool, with what to do about another rbw that would lock the vault.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Task, Window, div, px,
 };
-use rbw_desktop_core::{APP_NAME, AccountId, CommandLineTool, Error, OtherRbw, ToolState};
+use rbw_desktop_core::{APP_NAME, CommandLineTool, Error, OtherRbw, ToolState};
 use rbw_desktop_ui::{
     ActiveTheme as _, IconName, Select, Selected, field_error, icon, setting_row, settings_group,
     switch,
 };
 
 use super::note;
-use super::store::Store;
-use crate::accounts::{self, Accounts};
 use crate::backend;
 use crate::command_line;
 use crate::preferences::{self, Prefs};
 use crate::tray::{self, MenuBar};
 
-const LOCK_AFTER: [u64; 7] = [60, 5 * 60, 15 * 60, 30 * 60, 3600, 4 * 3600, 24 * 3600];
 const CLEAR_AFTER: [Option<u64>; 6] = [Some(10), Some(30), Some(60), Some(120), Some(300), None];
 
-/// An account's lock timeout menu.
-struct LockAfter {
-    select: Entity<Select>,
-    /// The choices it offers: the usual ones and, if it is set to
-    /// something else, that.
-    choices: Vec<Duration>,
-    _selected: Subscription,
-}
-
 pub struct GeneralPage {
-    store: Entity<Store>,
     clear_after: Entity<Select>,
-    /// For each account, how long it stays unlocked. An account that goes
-    /// takes its menu and what follows the menu with it.
-    lock_after: HashMap<AccountId, LockAfter>,
     /// The command line tool; `None` until known, or when the app has no
     /// rbw of its own to link.
     tool: Option<CommandLineTool>,
@@ -57,7 +39,7 @@ pub struct GeneralPage {
 }
 
 impl GeneralPage {
-    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let prefs = Prefs::global(cx);
         let clear = prefs.read(cx).get().clipboard_clear;
         let clear_after = cx.new(|cx| {
@@ -68,7 +50,7 @@ impl GeneralPage {
                 cx,
             )
         });
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe(&clear_after, |_, _, Selected(index), cx| {
                 let clear = CLEAR_AFTER[*index].map(Duration::from_secs);
                 preferences::update(cx, move |preferences| preferences.clipboard_clear = clear);
@@ -79,20 +61,12 @@ impl GeneralPage {
                     .update(cx, |select, cx| select.set_selected(index, cx));
                 cx.notify();
             }),
-            cx.observe(&store, |this, _, cx| this.follow_store(cx)),
-            // An account that goes takes its lock timeout's menu with it.
-            cx.observe(&Accounts::global(cx), |this, _, cx| this.follow_store(cx)),
         ];
-        let subscriptions = subscriptions
-            .into_iter()
-            .chain(
-                MenuBar::global(cx).map(|menu_bar| cx.observe(&menu_bar, |_, _, cx| cx.notify())),
-            )
-            .collect();
+        subscriptions.extend(
+            MenuBar::global(cx).map(|menu_bar| cx.observe(&menu_bar, |_, _, cx| cx.notify())),
+        );
         let mut this = Self {
-            store,
             clear_after,
-            lock_after: HashMap::new(),
             tool: None,
             tool_busy: None,
             tool_problem: None,
@@ -107,7 +81,6 @@ impl GeneralPage {
             },
             _subscriptions: subscriptions,
         };
-        this.follow_store(cx);
         this.refresh_command_line(cx);
         this
     }
@@ -227,70 +200,6 @@ impl GeneralPage {
             .children(below)
             .into_any_element()
     }
-
-    /// Keeps a lock timeout menu for each account whose settings are known.
-    fn follow_store(&mut self, cx: &mut Context<Self>) {
-        let accounts: Vec<AccountId> = Accounts::global(cx)
-            .read(cx)
-            .list()
-            .iter()
-            .map(|account| account.id.clone())
-            .collect();
-        self.lock_after.retain(|id, _| accounts.contains(id));
-        for id in accounts {
-            let Some(timeout) = self.store.read(cx).get(&id).map(|s| s.lock_timeout) else {
-                continue;
-            };
-            let mut choices: Vec<Duration> = LOCK_AFTER
-                .iter()
-                .copied()
-                .map(Duration::from_secs)
-                .collect();
-            if !choices.contains(&timeout) {
-                choices.push(timeout);
-            }
-            let selected = choices
-                .iter()
-                .position(|d| *d == timeout)
-                .unwrap_or_default();
-            let labels: Vec<String> = choices.iter().copied().map(duration_label).collect();
-            match self.lock_after.get_mut(&id) {
-                Some(known) => {
-                    if known.choices != choices || known.select.read(cx).selected() != selected {
-                        known
-                            .select
-                            .update(cx, |select, cx| select.set_options(labels, selected, cx));
-                        known.choices = choices;
-                    }
-                }
-                None => {
-                    let select = cx.new(|cx| Select::new("Lock after", labels, selected, cx));
-                    let account = id.clone();
-                    let selected = cx.subscribe(&select, move |this, _, Selected(index), cx| {
-                        let Some(timeout) = this
-                            .lock_after
-                            .get(&account)
-                            .and_then(|known| known.choices.get(*index).copied())
-                        else {
-                            return;
-                        };
-                        this.store.update(cx, |store, cx| {
-                            store.update(&account, |s| s.lock_timeout = timeout, cx)
-                        });
-                    });
-                    self.lock_after.insert(
-                        id,
-                        LockAfter {
-                            select,
-                            choices,
-                            _selected: selected,
-                        },
-                    );
-                }
-            }
-        }
-        cx.notify();
-    }
 }
 
 /// Another rbw, if one is found; looking for it may fail without keeping
@@ -324,7 +233,7 @@ fn clear_label(seconds: Option<u64>) -> String {
 }
 
 /// A duration as people say it: "30 seconds", "1 minute", "4 hours".
-fn duration_label(duration: Duration) -> String {
+pub(super) fn duration_label(duration: Duration) -> String {
     let seconds = duration.as_secs();
     let (count, unit) = match seconds {
         s if s % 86_400 == 0 => (s / 86_400, "day"),
@@ -341,21 +250,6 @@ fn duration_label(duration: Duration) -> String {
 
 impl Render for GeneralPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let accounts = Accounts::global(cx).read(cx).list().to_vec();
-        let several = accounts.len() > 1;
-        let lock_rows: Vec<_> = accounts
-            .iter()
-            .filter_map(|account| {
-                let select = &self.lock_after.get(&account.id)?.select;
-                Some(if several {
-                    setting_row(accounts::name(account), None, select.clone(), cx)
-                } else {
-                    setting_row("Lock after", None, select.clone(), cx)
-                })
-            })
-            .collect();
-        let lock_group = (!lock_rows.is_empty())
-            .then(|| settings_group(several.then(|| "Lock after".into()), lock_rows, cx));
         let preferences = Prefs::global(cx).read(cx).get().clone();
         let menu_bar_note = if MenuBar::global(cx)
             .is_some_and(|menu_bar| preferences.menu_bar && menu_bar.read(cx).unseen())
@@ -449,7 +343,6 @@ impl Render for GeneralPage {
             .flex()
             .flex_col()
             .gap(px(22.))
-            .children(lock_group)
             .child(other)
             .children(tool)
     }

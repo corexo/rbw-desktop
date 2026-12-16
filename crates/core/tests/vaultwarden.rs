@@ -375,6 +375,11 @@ fn against_vaultwarden() {
             path: "/opt/homebrew/bin/rbw".into(),
             version: Some("1.18.1".into()),
         }),
+        account_labels: std::collections::BTreeMap::from([
+            (String::new(), "Privat".into()),
+            ("work".into(), "Firma".into()),
+        ]),
+        account_order: vec!["work".into(), String::new()],
     };
     backend.set_preferences(&preferences).unwrap();
     assert_eq!(backend.preferences().unwrap(), preferences);

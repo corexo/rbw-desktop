@@ -216,6 +216,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Sync Now", vault::Sync),
             MenuItem::action("Lock", vault::Lock),
+            MenuItem::action("Lock All Accounts", vault::LockAll),
         ]),
     ]
 }

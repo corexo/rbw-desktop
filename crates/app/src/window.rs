@@ -529,6 +529,10 @@ impl MainWindow {
             Request::AddAccount => self.add_account(window, cx),
             Request::CancelAdd => self.show_current(window, cx),
             Request::Locked(id) => self.locked_here = Some(id),
+            Request::LockAll => self.lock_all_accounts(window, cx),
+            Request::ManageAccounts => {
+                crate::settings::open(Some(crate::settings::Page::Accounts), cx);
+            }
             Request::SignedIn(id) => {
                 self.choose(Some(id), cx);
                 self.show_next = true;
@@ -575,6 +579,36 @@ impl MainWindow {
         if let Screen::Vault(view) = &self.screen {
             view.update(cx, |vault, cx| vault.finish_autofill(expires, window, cx));
         }
+    }
+
+    fn lock_all_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Vault(view) = &self.screen {
+            if view.read(cx).editing() {
+                alerts::toast("Save or cancel the item you’re editing first.", window, cx);
+                return;
+            }
+            #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+            view.update(cx, |vault, cx| vault.dismiss_autofill(cx));
+        }
+        self.locked_here = self.accounts.as_ref().and_then(|accounts| {
+            accounts
+                .read(cx)
+                .current()
+                .map(|account| account.id.clone())
+        });
+        let locking = accounts::lock_all(cx);
+        let asked = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let failed = locking.await;
+            if let Some((_, error)) = failed.into_iter().next() {
+                asked
+                    .update(cx, |_, window, cx| {
+                        alerts::toast(backend::describe(&error), window, cx);
+                    })
+                    .ok();
+            }
+        })
+        .detach();
     }
 
     /// Shows this account, in whatever state it is.

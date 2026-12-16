@@ -89,6 +89,10 @@ impl Prefs {
         cx.global::<Shared>().0.clone()
     }
 
+    pub fn try_global(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<Shared>().map(|shared| shared.0.clone())
+    }
+
     pub fn get(&self) -> &Preferences {
         &self.preferences
     }
@@ -165,6 +169,11 @@ pub fn when_read(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     } else {
         prefs.update(cx, |prefs, _| prefs.waiting.push(Box::new(then)));
     }
+}
+
+/// Reads or changes [`Prefs`] without registering a test harness dependency on it.
+pub fn try_global(cx: &App) -> Option<Entity<Prefs>> {
+    Prefs::try_global(cx)
 }
 
 /// [`Prefs::update`] from anywhere.

@@ -212,8 +212,9 @@ impl TransferForm {
             .as_ref()
             .and_then(|old| candidates.iter().position(|a| same_owner(old, a)))
             .map_or(0, |i| i + 1);
-        let labels = std::iter::once("Choose an account".to_owned())
-            .chain(candidates.iter().map(|a| account_label(a, accounts)));
+        let labels: Vec<String> = std::iter::once("Choose an account".to_owned())
+            .chain(candidates.iter().map(|a| account_label(a, accounts, cx)))
+            .collect();
         self.account_choice
             .update(cx, |choice, cx| choice.set_options(labels, selected, cx));
         self.candidates = candidates;
@@ -352,7 +353,7 @@ impl Render for TransferForm {
         let target_valid = target.is_some_and(|a| available(a, cx));
         let mode = self.mode(cx);
         let ready = owner_valid && target_valid && self.folder(cx).is_some();
-        let source_label = account_label(&self.owner, accounts);
+        let source_label = account_label(&self.owner, accounts, cx);
         let foreground = cx.theme().colors.text;
         let mut content = div()
             .track_focus(&self.focus)
@@ -387,8 +388,10 @@ impl Render for TransferForm {
             .child(self.source.name().to_owned());
         if self.busy || self.completed {
             if let Some(target) = target {
-                content =
-                    content.child(format!("Destination: {}", account_label(target, accounts)));
+                content = content.child(format!(
+                    "Destination: {}",
+                    account_label(target, accounts, cx)
+                ));
             }
         } else {
             content = content

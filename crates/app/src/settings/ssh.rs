@@ -148,7 +148,10 @@ impl SshPage {
             .as_ref()
             .and_then(|id| self.choices.iter().position(|choice| choice == id))
             .unwrap_or_default();
-        let labels: Vec<String> = accounts.iter().map(accounts::name).collect();
+        let labels: Vec<String> = accounts
+            .iter()
+            .map(|account| accounts::display_name(account, cx))
+            .collect();
         self.chooser
             .update(cx, |chooser, cx| chooser.set_options(labels, selected, cx));
     }
@@ -333,7 +336,7 @@ impl SshPage {
             SshService::InstalledForOther(other) => {
                 let owner = accounts
                     .get(other)
-                    .map_or_else(|| other.to_string(), accounts::name);
+                    .map_or_else(|| other.to_string(), |a| accounts::display_name(a, cx));
                 value(off, format!("Set up for {owner}").into())
             }
             SshService::Unsupported => value(off, "Not available here".into()),

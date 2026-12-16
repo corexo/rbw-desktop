@@ -83,9 +83,18 @@ pub fn covers(account: &AccountId, cx: &App) -> bool {
     })
 }
 
-/// How many accounts the PIN unlocks.
-pub fn count(cx: &App) -> usize {
-    cx.try_global::<Pin>().map_or(0, |pin| pin.covered.len())
+pub fn has_key(cx: &App) -> bool {
+    cx.try_global::<Pin>().is_some_and(|pin| pin.key.is_some())
+}
+
+fn unlocked_accounts(cx: &App) -> Vec<AccountId> {
+    Accounts::global(cx)
+        .read(cx)
+        .list()
+        .iter()
+        .filter(|account| account.state == LockState::Unlocked)
+        .map(|account| account.id.clone())
+        .collect()
 }
 
 /// Makes `secret` the PIN, for every account unlocked now.
@@ -93,13 +102,12 @@ pub fn set(secret: Secret, cx: &mut App) -> Task<Result<()>> {
     let Some(store) = pin(cx).store.clone() else {
         return Task::ready(Err(Error::NoPin));
     };
-    let unlocked: Vec<AccountId> = Accounts::global(cx)
-        .read(cx)
-        .list()
-        .iter()
-        .filter(|account| account.state == LockState::Unlocked)
-        .map(|account| account.id.clone())
-        .collect();
+    let unlocked = unlocked_accounts(cx);
+    if unlocked.is_empty() {
+        return Task::ready(Err(Error::Other(
+            "Unlock at least one account before setting a PIN.".into(),
+        )));
+    }
     let call = backend::call(cx, move |backend| {
         let key = store.set(&secret)?;
         // one that can't join is unlocked with its password, as before
@@ -118,6 +126,28 @@ pub fn set(secret: Secret, cx: &mut App) -> Task<Result<()>> {
         if let (false, Some(error)) = (joined, failed) {
             store.remove()?;
             return Err(error);
+        }
+        Ok((key, ()))
+    });
+    finish(call, cx)
+}
+
+/// Changes the PIN from `current` to `new_pin` and adds any newly unlocked
+/// account not yet covered by the PIN.
+pub fn change(current: Secret, new_pin: Secret, cx: &mut App) -> Task<Result<()>> {
+    let Some(store) = pin(cx).store.clone() else {
+        return Task::ready(Err(Error::NoPin));
+    };
+    let unlocked = unlocked_accounts(cx);
+    let call = backend::call(cx, move |backend| {
+        let key = store.change(&current, &new_pin)?;
+        let already = store.accounts();
+        for account in &unlocked {
+            if !already.iter().any(|profile| profile == account.profile())
+                && let Err(error) = seal(backend, &store, &key, account)
+            {
+                log::warn!("the PIN can't unlock the account: {error}");
+            }
         }
         Ok((key, ()))
     });
@@ -306,6 +336,64 @@ mod tests {
 
         cx.update(remove).unwrap();
         assert!(!cx.update(|cx| is_set(cx)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    async fn setting_requires_unlocked_account_and_change_rotates_pin(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = Arc::new(FakeBackend::new());
+        let ids: Vec<AccountId> = fake.accounts().unwrap().into_iter().map(|a| a.id).collect();
+        let dir = std::env::temp_dir().join(format!("rbw-desktop-app-pin-chg-{}", rand_suffix()));
+        cx.update(|cx| {
+            crate::backend::init(fake.clone(), cx);
+            crate::accounts::init(cx);
+            use_store(PinStore::new(&dir), cx);
+        });
+        cx.run_until_parked();
+
+        // Setting a PIN while every account is locked is rejected without creating pin.json.
+        assert!(
+            cx.update(|cx| set(Secret::new("123456"), cx))
+                .await
+                .is_err()
+        );
+        assert!(!cx.update(|cx| is_set(cx)));
+
+        fake.unlock_now(&ids[0]);
+        cx.update(accounts::refresh);
+        cx.run_until_parked();
+        cx.update(|cx| set(Secret::new("123456"), cx))
+            .await
+            .unwrap();
+        let lock0 = cx.update(|cx| lock(ids[0].clone(), cx));
+        lock0(fake.as_ref()).unwrap();
+
+        // Rotating the PIN also seals another account currently unlocked.
+        fake.unlock(&ids[1], &Secret::new(FakeBackend::PASSWORD))
+            .unwrap();
+        cx.update(accounts::refresh);
+        cx.run_until_parked();
+        cx.update(|cx| change(Secret::new("123456"), Secret::new("654321"), cx))
+            .await
+            .unwrap();
+        assert!(cx.update(|cx| covers(&ids[0], cx) && covers(&ids[1], cx)));
+        let lock1 = cx.update(|cx| lock(ids[1].clone(), cx));
+        lock1(fake.as_ref()).unwrap();
+
+        assert_eq!(
+            cx.update(|cx| unlock(Secret::new("123456"), cx)).await,
+            Err(Error::WrongPin { left: 4 })
+        );
+        cx.update(|cx| unlock(Secret::new("654321"), cx))
+            .await
+            .unwrap();
+        for account in fake.accounts().unwrap() {
+            assert_eq!(account.state, LockState::Unlocked);
+        }
+
+        cx.update(remove).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

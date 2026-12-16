@@ -169,7 +169,26 @@ impl VaultView {
         let several = !switcher.is_empty();
         let mut rows = Vec::new();
         if several {
-            rows.push(section_label("Accounts", cx).into_any_element());
+            let manage = cx.entity().downgrade();
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().child(section_label("Accounts", cx)))
+                    .child(
+                        button("manage-accounts")
+                            .icon(IconName::Gear)
+                            .style(ButtonStyle::Flat)
+                            .size(px(22.))
+                            .accessibility_label("Manage Accounts")
+                            .on_click(move |_, _, cx| {
+                                manage
+                                    .update(cx, |_, cx| cx.emit(Request::ManageAccounts))
+                                    .ok();
+                            }),
+                    )
+                    .into_any_element(),
+            );
         }
         rows.push(
             nav_row(
@@ -248,8 +267,8 @@ impl VaultView {
             ));
         }
 
-        let name = accounts::name(&self.account);
-        let shown = accounts::short_name(&self.account, &self.accounts);
+        let name = accounts::display_name(&self.account, cx);
+        let shown = accounts::short_name(&self.account, &self.accounts, cx);
         let theme = cx.theme();
         let (hover, pressed, dim, separator) = (
             theme.colors.hover,

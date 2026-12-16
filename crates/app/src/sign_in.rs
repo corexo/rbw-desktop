@@ -200,6 +200,13 @@ impl SignIn {
         }
     }
 
+    fn display_name(&self, cx: &App) -> String {
+        match &self.existing {
+            Some(account) => accounts::display_name(account, cx),
+            None => self.text(&self.email, cx),
+        }
+    }
+
     fn chosen_server(&self, cx: &App) -> Option<Server> {
         server(self.server, &self.text(&self.server_url, cx))
     }
@@ -515,7 +522,8 @@ impl SignIn {
                 line("Sign in to another Bitwarden account.".into()),
             ),
             Step::Password if self.existing.is_some() => {
-                ("Sign In".into(), Some(self.render_who(email, cx)))
+                let shown = self.display_name(cx);
+                ("Sign In".into(), Some(self.render_who(shown, cx)))
             }
             Step::Password => ("Master Password".into(), line(email)),
             Step::Verification(methods) => {
