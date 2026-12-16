@@ -490,6 +490,57 @@ impl ItemEditor {
         Group::new("fields", card().on_surface().rows(rows), focus)
     }
 
+    /// A login's passkeys, each with a button to remove it.
+    fn render_passkeys(&self, cx: &mut Context<Self>) -> Group {
+        if self.kind != ItemKind::Login || self.passkeys.is_empty() {
+            return Group::empty("passkeys");
+        }
+        let theme = cx.theme();
+        let small = theme.metrics.small_text_size;
+        let dim = theme.colors.text_secondary;
+        let rows: Vec<AnyElement> = self
+            .passkeys
+            .iter()
+            .map(|row| {
+                let id = row.id;
+                let value = div()
+                    .flex_1()
+                    .min_w_0()
+                    .py(px(6.))
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(row.title.clone()))
+                    .when_some(row.subtitle.clone(), |d, subtitle| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .text_size(small)
+                                .text_color(dim)
+                                .child(subtitle),
+                        )
+                    });
+                let control = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(value)
+                    .child(
+                        remove_button(
+                            ("remove-passkey", id),
+                            format!("Remove Passkey {}", row.title),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.remove_passkey(id, window, cx),
+                        )),
+                    );
+                form_row(IconName::TouchId, "Passkey", control, cx)
+            })
+            .collect();
+        Group::new("passkeys", card().on_surface().rows(rows), vec![])
+    }
+
     /// The groups an identity has besides its name.
     fn render_identity(&self, cx: &App) -> [Group; 3] {
         if self.kind != ItemKind::Identity {
@@ -762,6 +813,7 @@ impl ItemEditor {
     /// next and springs to a new one.
     fn groups(&self, window: &Window, cx: &mut Context<Self>) -> Vec<Group> {
         let mut groups = vec![self.render_main(window, cx)];
+        groups.push(self.render_passkeys(cx));
         groups.extend(self.render_identity(cx));
         groups.push(self.render_fields(cx));
         groups.push(self.render_notes(cx));

@@ -159,6 +159,15 @@ struct FieldRow {
     _subscriptions: Vec<Subscription>,
 }
 
+/// A login's passkey as shown in the editor; only its index in the original
+/// login is kept, never its private key.
+struct PasskeyRow {
+    id: usize,
+    origin: usize,
+    title: String,
+    subtitle: Option<String>,
+}
+
 /// The name of a folder being created, with what follows its field.
 struct NewFolder {
     input: Entity<InputState>,
@@ -215,6 +224,8 @@ pub struct ItemEditor {
     private_key: Entity<TextareaState>,
     websites: Vec<WebsiteRow>,
     fields: Vec<FieldRow>,
+    passkeys: Vec<PasskeyRow>,
+    passkeys_editable: bool,
     next_row: usize,
     /// Groups shown though empty, which "Add Field" asked for.
     added: Vec<Extra>,
@@ -380,6 +391,8 @@ impl ItemEditor {
             private_key,
             websites: vec![],
             fields: vec![],
+            passkeys: vec![],
+            passkeys_editable: false,
             next_row: 0,
             added: vec![],
             add_menu_open: false,
@@ -420,6 +433,20 @@ impl ItemEditor {
         }
         for field in &shown.fields {
             this.add_field_row(field, window, cx);
+        }
+        if let ItemContent::Login(login) = &data.content
+            && let Some(list) = &login.passkeys
+        {
+            this.passkeys_editable = true;
+            for (origin, passkey) in list.iter().enumerate() {
+                let id = this.next_row();
+                this.passkeys.push(PasskeyRow {
+                    id,
+                    origin,
+                    title: super::passkey::title(passkey),
+                    subtitle: super::passkey::subtitle(passkey),
+                });
+            }
         }
         // What the fields hold, which may differ from the item: a one-line
         // field drops tabs and line breaks.
@@ -526,6 +553,9 @@ impl ItemEditor {
                 })
                 .collect(),
             fields: self.fields.iter().map(|row| row.text(cx)).collect(),
+            passkeys: self
+                .passkeys_editable
+                .then(|| self.passkeys.iter().map(|row| row.origin).collect()),
         }
     }
 
@@ -710,6 +740,12 @@ impl ItemEditor {
 
     fn remove_field(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.fields.retain(|row| row.id != id);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn remove_passkey(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.passkeys.retain(|row| row.id != id);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -1095,5 +1131,122 @@ impl Focusable for ItemEditor {
 impl Render for ItemEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_sheet(window, cx)
+    }
+}
+
+#[cfg(all(test, feature = "headless-tests"))]
+mod headless_tests {
+    use super::*;
+    use rbw_desktop_core::{Backend, FakeBackend, Login, Passkey};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn wait_until(cx: &mut gpui::VisualTestContext, mut ready: impl FnMut(&mut gpui::App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if cx.update(|_, cx| ready(cx)) {
+                cx.run_until_parked();
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background condition"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn sample_passkey(credential_id: &str, user_name: &str) -> Passkey {
+        Passkey {
+            credential_id: credential_id.into(),
+            key_type: "public-key".into(),
+            key_algorithm: "ECDSA".into(),
+            key_curve: "P-256".into(),
+            private_key: Secret::new(format!("secret-for-{credential_id}")),
+            rp_id: "github.com".into(),
+            user_handle: Some("dXNlcg".into()),
+            user_name: Some(user_name.into()),
+            counter: "0".into(),
+            rp_name: Some("GitHub".into()),
+            user_display_name: Some(user_name.into()),
+            discoverable: "true".into(),
+            creation_date: "2026-12-11T15:39:28Z".into(),
+        }
+    }
+
+    #[test]
+    fn removing_a_passkey_marks_changed_and_saves_to_backend() {
+        let fake = Arc::new(FakeBackend::empty());
+        let account_id = fake
+            .add_account(&rbw_desktop_core::Server::BitwardenCom, "alex@example.com")
+            .unwrap();
+        fake.unlock_now(&account_id);
+
+        let pk1 = sample_passkey("cred-1", "alex-one");
+        let pk2 = sample_passkey("cred-2", "alex-two");
+        let mut data = ItemData::new(ItemKind::Login);
+        data.name = "Editor Passkey Login".into();
+        data.content = ItemContent::Login(Login {
+            username: "alex".into(),
+            passkeys: Some(vec![pk1.clone(), pk2.clone()]),
+            ..Login::default()
+        });
+        let created = fake.create_item(&account_id, &data).unwrap();
+        let stored_item = fake.item(&account_id, &created.id).unwrap();
+
+        let mut test = gpui::TestAppContext::single();
+        test.update(|cx| {
+            rbw_desktop_ui::init(cx);
+            crate::backend::init(fake.clone(), cx);
+            crate::clipboard::init(cx);
+            crate::icons::init(cx);
+            crate::preferences::init(cx);
+            crate::vault_cache::init(cx);
+            crate::accounts::init(cx);
+            crate::vault::init(cx);
+        });
+
+        let mut editor_entity = None;
+        let mut vault_entity = None;
+        let (_root, cx) = test.add_window_view(|window, cx| {
+            let accounts = fake.accounts().unwrap();
+            let vault_view = cx.new(|cx| VaultView::new(accounts[0].clone(), accounts, window, cx));
+            let editor = cx.new(|cx| {
+                ItemEditor::edit(
+                    account_id.clone(),
+                    stored_item.clone(),
+                    vec![],
+                    vault_view.downgrade(),
+                    window,
+                    cx,
+                )
+            });
+            vault_entity = Some(vault_view);
+            editor_entity = Some(editor.clone());
+            gpui::base::Root::new(editor, window, cx)
+        });
+        let _vault = vault_entity.unwrap();
+        let editor = editor_entity.unwrap();
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                assert!(!editor.has_changes(cx));
+                assert_eq!(editor.passkeys.len(), 2);
+                let first_id = editor.passkeys[0].id;
+                editor.remove_passkey(first_id, window, cx);
+                assert!(editor.has_changes(cx));
+                assert_eq!(editor.passkeys.len(), 1);
+                editor.save(&Save, window, cx);
+            });
+        });
+        wait_until(cx, |cx| !editor.read(cx).saving);
+
+        let saved = fake.item(&account_id, &created.id).unwrap();
+        let ItemContent::Login(saved_login) = &saved.data.content else {
+            unreachable!()
+        };
+        assert_eq!(saved_login.passkeys.as_deref(), Some(&[pk2][..]));
     }
 }

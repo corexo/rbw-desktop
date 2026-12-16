@@ -2,7 +2,7 @@
 
 use crate::{
     Card, CustomField, FieldValue, Folder, FolderId, Identity, Item, ItemContent, ItemData, ItemId,
-    Login, Secret, Server, SshKey, UriMatch, Website,
+    Login, Passkey, Secret, Server, SshKey, UriMatch, Website,
 };
 
 pub const PERSONAL: &str = "personal";
@@ -173,6 +173,7 @@ impl Vault {
 trait ItemExt {
     fn favorite(&mut self) -> &mut Self;
     fn code(&mut self) -> &mut Self;
+    fn passkey(&mut self, rp_id: &str, rp_name: &str, user_name: &str, created: &str) -> &mut Self;
     fn notes(&mut self, notes: &str) -> &mut Self;
     fn field(&mut self, name: &str, value: FieldValue) -> &mut Self;
     fn shared(&mut self, organization: &str, editable: bool) -> &mut Self;
@@ -188,6 +189,40 @@ impl ItemExt for Item {
     fn code(&mut self) -> &mut Self {
         if let ItemContent::Login(login) = &mut self.data.content {
             login.totp = Secret::new(format!("JBSWY3DPEHPK3PXP{}", self.data.name.len()));
+        }
+        self
+    }
+
+    fn passkey(&mut self, rp_id: &str, rp_name: &str, user_name: &str, created: &str) -> &mut Self {
+        if let ItemContent::Login(login) = &mut self.data.content {
+            let index = login.passkeys.as_ref().map_or(0, Vec::len);
+            let tag = self
+                .id
+                .0
+                .bytes()
+                .chain(rp_id.bytes())
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                });
+            let id = format!(
+                "00000000-0000-4000-8000-{:012x}",
+                (tag ^ (index as u64)) & 0xffff_ffff_ffff
+            );
+            login.passkeys.get_or_insert_default().push(Passkey {
+                credential_id: id,
+                key_type: "public-key".into(),
+                key_algorithm: "ECDSA".into(),
+                key_curve: "P-256".into(),
+                private_key: Secret::new(format!("demo-passkey-key-{rp_id}-{index}")),
+                rp_id: rp_id.to_string(),
+                user_handle: Some("ZGVtbw".into()),
+                user_name: Some(user_name.to_string()),
+                counter: "0".into(),
+                rp_name: Some(rp_name.to_string()),
+                user_display_name: Some(user_name.to_string()),
+                discoverable: "true".into(),
+                creation_date: created.to_string(),
+            });
         }
         self
     }
@@ -311,13 +346,21 @@ fn personal() -> DemoAccount {
             "https://accounts.google.com",
         )
         .favorite()
-        .code();
-    vault.login(
-        "Apple Account",
-        Some("Personal"),
-        me,
-        "https://account.apple.com",
-    );
+        .code()
+        .passkey(
+            "google.com",
+            "Google",
+            "alex.martin@gmail.example",
+            "2026-11-28T09:15:00Z",
+        );
+    vault
+        .login(
+            "Apple Account",
+            Some("Personal"),
+            me,
+            "https://account.apple.com",
+        )
+        .passkey("apple.com", "Apple", me, "2026-12-11T15:39:28Z");
     vault
         .login(
             "Proton Mail",
