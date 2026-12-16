@@ -51,8 +51,10 @@ find a password, copy it and save a new one without reading anything.
 * Several accounts side by side, each locked or unlocked on its own. With
   more than one, all are in view at the top of the sidebar, on the lock
   screen and in the menu bar panel, with a lock on those that are locked;
-  a click or Ctrl+1 to Ctrl+9 (⌘ on a Mac) switches. Sign out removes the account from this
-  computer.
+  a click or Ctrl+1 to Ctrl+9 (⌘ on a Mac) switches. In Settings, Accounts,
+  accounts can be given custom display names, reordered, synced, locked,
+  unlocked or removed individually, or synced and locked together (`Lock All`).
+  Sign out removes the account from this computer.
 
 ### Locking
 
@@ -62,17 +64,21 @@ find a password, copy it and save a new one without reading anything.
   right after Lock was chosen in the window, and not again after a cancel,
   until the window comes back to the front. Its button stays, filled, and
   Return with the password field empty asks for it too.
-* A PIN, set under Settings, Accounts, unlocks every account it was set
+* A PIN, set or changed under Settings, Accounts, unlocks every account it was set
   for at once, from the lock screen, also after a restart; "Use Master
-  Password" there switches back. It keeps each account's rbw session key,
+  Password" there switches back. Settings, Accounts shows which accounts are
+  included and lets you add or remove individual unlocked accounts. It keeps
+  each account's rbw session key,
   sealed with a key that Argon2id of the PIN and a secret of this
   computer's account open (DPAPI on Windows, the login keychain on macOS,
   a private file on Linux).
   An account unlocked with its password while the app runs joins it, one
   signed out of or whose password changed drops out, and five wrong PINs in
   a row remove it. Accounts it unlocks lock with `rbw lock --keep-session`.
-* Lock from the sidebar, the menu bar item, the app menu, and automatically
-  after the timeout the account is configured with.
+* Lock individually or all unlocked accounts together from the sidebar, the
+  account menu, the menu bar/tray item, Settings, Accounts or the app menu,
+  and automatically after each account's configured timeout (`Lock after`,
+  configurable per account under Settings, Accounts with `Apply to All`).
 
 ### Vault
 
@@ -169,7 +175,7 @@ find a password, copy it and save a new one without reading anything.
   An item that asks for the master password again asks for it in the
   panel, then copies what was asked for; Escape goes back to the list. It
   shows the account the main window shows. Nothing about SSH lives here.
-* The item's menu has Open Vault, Lock and Quit.
+* The item's menu has Open Vault, Lock, Lock All and Quit.
 * While the item shows, closing the last window leaves the app running.
   On macOS the app then leaves the Dock and the app switcher, as other
   apps that live in the menu bar do, and comes back to them with its next
@@ -184,8 +190,10 @@ find a password, copy it and save a new one without reading anything.
 
 ### Settings
 
-* General (lock timeout, clipboard clearing, website icons, the command
-  line tool), Accounts,
+* General (clipboard clearing, website icons, menu bar/tray, Windows startup,
+  and the command line tool), Accounts (display names, ordering, per-account
+  lock timeouts with "Apply to All", sync/lock actions, Touch ID and PIN
+  management),
   SSH Agent, About.
 
 ## What it does not do

@@ -117,16 +117,71 @@ impl PinStore {
             self.remove_files()?;
             return Err(Error::NoPin);
         };
-        let derived = derive(pin, &file.salt, &device)?;
+        let key = self.verify_pin(pin, &mut file, &device)?;
+        if file.failures > 0 {
+            file.failures = 0;
+            self.write(&file)?;
+        }
+        Ok(PinKey(key))
+    }
+
+    /// Replaces the current PIN with `new_pin` while re-sealing every covered
+    /// account session under a fresh key and salt.
+    pub fn change(&self, current: &Secret, new_pin: &Secret) -> Result<PinKey> {
+        if new_pin.expose().chars().count() < MIN_LENGTH {
+            return Err(Error::Other(format!(
+                "a PIN has at least {MIN_LENGTH} characters"
+            )));
+        }
+        let _changing = self.changing();
+        let mut file = self.read().ok_or(Error::NoPin)?;
+        let Some(device) = device::read(&self.device)? else {
+            self.remove_files()?;
+            return Err(Error::NoPin);
+        };
+        let old_key = self.verify_pin(current, &mut file, &device)?;
+        let mut sessions = Vec::with_capacity(file.accounts.len());
+        for (profile, sealed) in &file.accounts {
+            if let Some(session) = open(&old_key, profile.as_bytes(), sealed) {
+                sessions.push((profile.clone(), session));
+            }
+        }
+        let mut new_key = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(new_key.as_mut());
+        let mut new_salt = vec![0u8; 16];
+        rand::rng().fill_bytes(&mut new_salt);
+        let derived = derive(new_pin, &new_salt, &device)?;
+        let sealed_key = seal(&derived, b"pin", new_key.as_ref())?;
+        let mut accounts = BTreeMap::new();
+        for (profile, session) in sessions {
+            accounts.insert(
+                profile.clone(),
+                seal(&new_key, profile.as_bytes(), &session)?,
+            );
+        }
+        let next = File {
+            version: VERSION,
+            salt: new_salt,
+            failures: 0,
+            key: sealed_key,
+            accounts,
+        };
+        self.write(&next)?;
+        Ok(PinKey(new_key))
+    }
+
+    fn verify_pin(
+        &self,
+        pin: &Secret,
+        file: &mut File,
+        device: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        let derived = derive(pin, &file.salt, device)?;
         match open(&derived, b"pin", &file.key) {
             Some(key) if key.len() == 32 => {
-                if file.failures > 0 {
-                    file.failures = 0;
-                    self.write(&file)?;
-                }
                 let mut opened = Zeroizing::new([0u8; 32]);
                 opened.copy_from_slice(&key);
-                Ok(PinKey(opened))
+                Ok(opened)
             }
             _ => {
                 file.failures += 1;
@@ -134,7 +189,7 @@ impl PinStore {
                     self.remove_files()?;
                     return Err(Error::NoPin);
                 }
-                self.write(&file)?;
+                self.write(file)?;
                 Err(Error::WrongPin {
                     left: TRIES - file.failures,
                 })
@@ -510,6 +565,69 @@ mod tests {
         assert_eq!(store.open(&Secret::new("123456")).err(), Some(Error::NoPin));
         assert!(!store.is_set());
         store.remove().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn changing_the_pin_re_seals_existing_sessions_and_enforces_tries() {
+        let (store, dir) = store();
+        let key = store.set(&Secret::new("123456")).unwrap();
+        store.seal(&key, "home", &Secret::new("session-a")).unwrap();
+        store.seal(&key, "work", &Secret::new("session-b")).unwrap();
+
+        // A short new PIN fails before touching failure count or current PIN.
+        assert!(
+            store
+                .change(&Secret::new("wrong-unused"), &Secret::new("123"))
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .change(&Secret::new("000000"), &Secret::new("654321"))
+                .err(),
+            Some(Error::WrongPin { left: 4 })
+        );
+
+        // Changing with the valid current PIN resets failures, keeps all sessions,
+        // and rejects the previous PIN afterward.
+        let rotated = store
+            .change(&Secret::new("123456"), &Secret::new("654321"))
+            .unwrap();
+        assert_eq!(store.accounts(), ["home", "work"]);
+        assert_eq!(
+            store.unseal(&rotated, "home").unwrap().expose(),
+            "session-a"
+        );
+        assert_eq!(
+            store.unseal(&rotated, "work").unwrap().expose(),
+            "session-b"
+        );
+        assert_eq!(
+            store.open(&Secret::new("123456")).err(),
+            Some(Error::WrongPin { left: 4 })
+        );
+        let reopened = store.open(&Secret::new("654321")).unwrap();
+        assert_eq!(
+            store.unseal(&reopened, "home").unwrap().expose(),
+            "session-a"
+        );
+
+        // Five wrong current-PIN attempts during change remove the PIN too.
+        for left in (1..TRIES).rev() {
+            assert_eq!(
+                store
+                    .change(&Secret::new("000000"), &Secret::new("999999"))
+                    .err(),
+                Some(Error::WrongPin { left })
+            );
+        }
+        assert_eq!(
+            store
+                .change(&Secret::new("000000"), &Secret::new("999999"))
+                .err(),
+            Some(Error::NoPin)
+        );
+        assert!(!store.is_set());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -23,6 +23,7 @@ pub struct Click;
 pub struct Item {
     icon: TrayIcon,
     lock: MenuItem,
+    lock_all: MenuItem,
 }
 
 impl Item {
@@ -38,10 +39,17 @@ impl Item {
         let image = template(svg, cx).ok_or("the icon can't be drawn")?;
         let open = MenuItem::with_id("open-vault", "Open Vault", true, None);
         let lock = MenuItem::with_id("lock", "Lock", false, None);
+        let lock_all = MenuItem::with_id("lock-all", "Lock All", false, None);
         let quit = MenuItem::with_id("quit", format!("Quit {APP_NAME}"), true, None);
         let menu = Menu::new();
-        menu.append_items(&[&open, &lock, &PredefinedMenuItem::separator(), &quit])
-            .map_err(|error| error.to_string())?;
+        menu.append_items(&[
+            &open,
+            &lock,
+            &lock_all,
+            &PredefinedMenuItem::separator(),
+            &quit,
+        ])
+        .map_err(|error| error.to_string())?;
         // The handlers can be set once: showing the item again keeps them,
         // and the channel they send to.
         let clicks = events.clone();
@@ -59,6 +67,7 @@ impl Item {
             let event = match event.id().as_ref() {
                 "open-vault" => Event::OpenVault,
                 "lock" => Event::Lock,
+                "lock-all" => Event::LockAll,
                 "quit" => Event::Quit,
                 _ => return,
             };
@@ -71,15 +80,20 @@ impl Item {
             .with_tooltip(APP_NAME)
             .build()
             .map_err(|error| error.to_string())?;
-        Ok(Self { icon, lock })
+        Ok(Self {
+            icon,
+            lock,
+            lock_all,
+        })
     }
 
     pub fn shown(&self) -> bool {
         true
     }
 
-    pub fn set_can_lock(&mut self, can_lock: bool, _: &mut App) {
+    pub fn set_lock_state(&mut self, can_lock: bool, can_lock_all: bool, _: &mut App) {
         self.lock.set_enabled(can_lock);
+        self.lock_all.set_enabled(can_lock_all);
     }
 
     /// Under the item, from where AppKit placed it.

@@ -8,6 +8,11 @@
   five wrong PINs remove it. Its key is sealed with Windows' DPAPI on
   Windows, in the login keychain on macOS, and with a file only the user can read on Linux. Needs
   rbw-ng with `rbw lock --keep-session`.
+* Account management overhaul: give accounts custom display names, reorder
+  them, manage per-account lock timeouts with "Apply to All", view last sync
+  times, sync/lock/unlock/remove accounts from Settings, Accounts, lock all
+  accounts at once (`Lock All` in menus and tray), and change the PIN or see
+  and manage which accounts are covered by it.
 * With several accounts, all of them show in the sidebar, on the lock screen
   and in the menu bar panel, locked ones with a lock, and switch with a click
   or Ctrl+1 to Ctrl+9.

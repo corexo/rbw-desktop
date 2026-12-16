@@ -4,11 +4,12 @@
 //! lock timeout too, shows everywhere at once; and the account menu the
 //! screens share.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use gpui::{
     Action, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Global, IntoElement,
-    KeyBinding, ParentElement as _, Task, Window,
+    KeyBinding, ParentElement as _, Subscription, Task, Window,
 };
 use rbw_desktop_core::{Account, AccountId, Error, ItemId, LockState, Server};
 use rbw_desktop_ui::{
@@ -51,6 +52,9 @@ const POLL_HIDDEN: Duration = Duration::from_secs(30);
 /// The accounts on this computer and their state, shared by every window.
 pub struct Accounts {
     list: Load<Vec<Account>>,
+    /// Unordered snapshot last delivered by the backend, re-sorted whenever
+    /// `Preferences::account_order` changes.
+    raw: Vec<Account>,
     /// The account chosen last in the main window, which the menu bar panel
     /// follows too.
     chosen: Option<AccountId>,
@@ -66,6 +70,7 @@ pub struct Accounts {
     /// When the last answer came.
     completed_at: Instant,
     _poll: Task<()>,
+    _prefs: Option<Subscription>,
 }
 
 /// Each time the accounts have been asked again, changed or not.
@@ -108,14 +113,23 @@ pub fn init(cx: &mut App) {
                 }
             }
         });
+        let prefs = crate::preferences::try_global(cx).map(|prefs| {
+            cx.observe(&prefs, |this: &mut Accounts, prefs, cx| {
+                let order = prefs.read(cx).get().account_order.clone();
+                this.apply_order(&order, cx);
+                cx.refresh_windows();
+            })
+        });
         let mut this = Accounts {
             list: Load::Loading,
+            raw: Vec::new(),
             chosen: None,
             refresh_task: Task::ready(()),
             in_flight: false,
             pending_refresh: false,
             completed_at: Instant::now(),
             _poll: poll,
+            _prefs: prefs,
         };
         this.refresh(cx);
         this
@@ -205,25 +219,43 @@ impl Accounts {
         cx.emit(Refreshed);
     }
 
+    fn apply_order(&mut self, order: &[String], cx: &mut Context<Self>) {
+        if !matches!(self.list, Load::Ready(_)) {
+            return;
+        }
+        let mut ordered = self.raw.clone();
+        order_accounts(&mut ordered, order);
+        if self.list.ready().map(Vec::as_slice) != Some(ordered.as_slice()) {
+            self.list = Load::Ready(ordered);
+            cx.notify();
+        }
+    }
+
     fn settle(&mut self, accounts: Vec<Account>, cx: &mut Context<Self>) {
-        if self.list.ready() == Some(&accounts) {
+        self.raw = accounts.clone();
+        let mut ordered = accounts;
+        let order = crate::preferences::try_global(cx)
+            .map(|prefs| prefs.read(cx).get().account_order.clone())
+            .unwrap_or_default();
+        order_accounts(&mut ordered, &order);
+        if self.list.ready() == Some(&ordered) {
             return;
         }
         // A secret copied from an account that locked or signed out goes
         // with it, and once none is unlocked, any secret.
-        let closed = closed(self.list(), &accounts);
+        let closed = closed(self.list(), &ordered);
         for account in &closed {
             clipboard::account_closed(account, cx);
             crate::vault_cache::clear_account(account, cx);
         }
-        let none_unlocked = !accounts
+        let none_unlocked = !ordered
             .iter()
             .any(|account| account.state == LockState::Unlocked);
         if !closed.is_empty() && none_unlocked {
             clipboard::all_closed(cx);
         }
-        crate::vault_cache::follow_accounts(self.list(), &accounts, cx);
-        self.list = Load::Ready(accounts);
+        crate::vault_cache::follow_accounts(self.list(), &ordered, cx);
+        self.list = Load::Ready(ordered);
         cx.notify();
     }
 }
@@ -287,12 +319,25 @@ pub fn sign_out(
     cx: &mut App,
     failed: impl FnOnce(Error, &mut Window, &mut App) + 'static,
 ) {
+    let shown = display_name(account, cx);
+    let (title, message, confirm) = if account.state == LockState::SignedOut {
+        (
+            format!("Remove {shown}?"),
+            "Its local profile is removed from this computer, for the rbw command line too.",
+            "Remove",
+        )
+    } else {
+        (
+            format!("Sign out of {shown}?"),
+            "Its vault is removed from this computer, for the rbw command line too. \
+             You can sign in again at any time.",
+            "Sign Out",
+        )
+    };
     let confirmation = Confirmation {
-        title: format!("Sign out of {}?", name(account)).into(),
-        message: "Its vault is removed from this computer, for the rbw command line too. \
-                  You can sign in again at any time."
-            .into(),
-        confirm: "Sign Out".into(),
+        title: title.into(),
+        message: message.into(),
+        confirm: confirm.into(),
         destructive: true,
     };
     let id = account.id.clone();
@@ -313,6 +358,18 @@ pub fn sign_out(
                 cx.default_global::<SigningOut>().0.remove(&id);
                 if result.is_ok() {
                     crate::pin::forget(&id, cx);
+                    if let Some(prefs) = crate::preferences::try_global(cx) {
+                        let profile = id.profile().to_string();
+                        prefs.update(cx, move |prefs, cx| {
+                            prefs.update(
+                                move |preferences| {
+                                    preferences.account_labels.remove(&profile);
+                                    preferences.account_order.retain(|known| known != &profile);
+                                },
+                                cx,
+                            );
+                        });
+                    }
                 }
                 if let Err(error) = result {
                     asked
@@ -324,6 +381,55 @@ pub fn sign_out(
         })
         .detach();
     });
+}
+
+/// Locks every currently unlocked account, keeping PIN sessions intact.
+pub fn lock_all(cx: &mut App) -> Task<Vec<(AccountId, Error)>> {
+    let unlocked: Vec<_> = Accounts::global(cx)
+        .read(cx)
+        .list()
+        .iter()
+        .filter(|account| account.state == LockState::Unlocked)
+        .map(|account| {
+            let id = account.id.clone();
+            let call = crate::pin::lock(id.clone(), cx);
+            (id, call)
+        })
+        .collect();
+    if unlocked.is_empty() {
+        return Task::ready(Vec::new());
+    }
+    let work = backend::call(cx, move |backend| {
+        let mut locked = Vec::new();
+        let mut failed = Vec::new();
+        for (id, lock_account) in unlocked {
+            match lock_account(backend) {
+                Ok(()) => locked.push(id),
+                Err(error) => failed.push((id, error)),
+            }
+        }
+        Ok((locked, failed))
+    });
+    cx.spawn(async move |cx| {
+        let (locked, failed) = match work.await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                log::warn!("locking all accounts: {error}");
+                return Vec::new();
+            }
+        };
+        cx.update(|cx| {
+            for id in &locked {
+                clipboard::account_closed(id, cx);
+                crate::vault_cache::clear_account(id, cx);
+            }
+            if failed.is_empty() {
+                clipboard::all_closed(cx);
+            }
+            refresh(cx);
+        });
+        failed
+    })
 }
 
 /// Whether the account is being signed out of.
@@ -348,6 +454,10 @@ pub enum Request {
     SignedIn(AccountId),
     /// The person locked this account in the window.
     Locked(AccountId),
+    /// Lock every unlocked account.
+    LockAll,
+    /// Open Settings directly on the Accounts page.
+    ManageAccounts,
 }
 
 /// A profile name may be reused after an account is removed.
@@ -406,6 +516,96 @@ pub(crate) fn server_name(server: &Server) -> String {
     }
 }
 
+pub(crate) fn order_accounts(accounts: &mut [Account], order: &[String]) {
+    if order.is_empty() {
+        return;
+    }
+    accounts.sort_by_key(|account| {
+        order
+            .iter()
+            .position(|profile| profile == account.id.profile())
+            .map_or((1, 0), |index| (0, index))
+    });
+}
+
+fn account_labels(cx: &App) -> BTreeMap<String, String> {
+    crate::preferences::try_global(cx)
+        .map(|prefs| prefs.read(cx).get().account_labels.clone())
+        .unwrap_or_default()
+}
+
+/// Optional custom label set by the user for `account`.
+pub fn custom_label(account: &Account, cx: &App) -> Option<String> {
+    crate::preferences::try_global(cx).and_then(|prefs| {
+        prefs
+            .read(cx)
+            .get()
+            .account_labels
+            .get(account.id.profile())
+            .map(|label| label.trim())
+            .filter(|label| !label.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+/// Custom display label if set, otherwise the account's email or profile name.
+pub fn display_name(account: &Account, cx: &App) -> String {
+    custom_label(account, cx).unwrap_or_else(|| name(account))
+}
+
+/// Saves or clears a custom display label for `id`.
+pub fn set_label(id: &AccountId, label: &str, cx: &mut App) {
+    let Some(prefs) = crate::preferences::try_global(cx) else {
+        return;
+    };
+    let profile = id.profile().to_string();
+    let trimmed = label.trim().to_string();
+    prefs.update(cx, |prefs, cx| {
+        prefs.update(
+            move |preferences| {
+                if trimmed.is_empty() {
+                    preferences.account_labels.remove(&profile);
+                } else {
+                    preferences
+                        .account_labels
+                        .insert(profile.clone(), trimmed.clone());
+                }
+            },
+            cx,
+        );
+    });
+    cx.refresh_windows();
+}
+
+/// Moves `id` up (`delta = -1`) or down (`delta = 1`) in the saved account order.
+pub fn move_account(id: &AccountId, delta: isize, cx: &mut App) {
+    let Some(prefs) = crate::preferences::try_global(cx) else {
+        return;
+    };
+    let mut profiles: Vec<String> = Accounts::global(cx)
+        .read(cx)
+        .list()
+        .iter()
+        .map(|account| account.id.profile().to_string())
+        .collect();
+    let Some(pos) = profiles.iter().position(|profile| profile == id.profile()) else {
+        return;
+    };
+    let Some(target) = pos.checked_add_signed(delta) else {
+        return;
+    };
+    if target >= profiles.len() {
+        return;
+    }
+    profiles.swap(pos, target);
+    prefs.update(cx, |prefs, cx| {
+        prefs.update(
+            move |preferences| preferences.account_order = profiles.clone(),
+            cx,
+        );
+    });
+}
+
 pub fn name(account: &Account) -> String {
     account
         .email
@@ -413,10 +613,14 @@ pub fn name(account: &Account) -> String {
         .unwrap_or_else(|| account.id.to_string())
 }
 
-/// The account's name where there is little room, as in the sidebar: the
-/// part of its email before the @ when it is the only account, which can't
-/// be mistaken for another.
-pub fn short_name(account: &Account, accounts: &[Account]) -> String {
+pub(crate) fn short_name_with(
+    account: &Account,
+    accounts: &[Account],
+    label: Option<&str>,
+) -> String {
+    if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) {
+        return label.to_string();
+    }
     let name = name(account);
     match name.split_once('@') {
         Some((local, _)) if accounts.len() <= 1 && !local.is_empty() => local.to_string(),
@@ -424,38 +628,63 @@ pub fn short_name(account: &Account, accounts: &[Account]) -> String {
     }
 }
 
-/// The account's name in the switcher, where all are in view: the part of
-/// its email before the @, or after it where another account shares that.
-fn switcher_label(account: &Account, accounts: &[Account]) -> String {
-    let full = name(account);
-    let others = || {
-        accounts
-            .iter()
-            .filter(|other| other.id != account.id)
-            .map(name)
-    };
-    // The same email on another server: the server says which.
-    // The same on the same server too: the profile's name.
-    let same = |other: &&Account| name(other) == full && other.id != account.id;
+/// The account's name where there is little room, as in the sidebar: its custom
+/// label when set, else the part of its email before the @ when it is the only
+/// account, which can't be mistaken for another.
+pub fn short_name(account: &Account, accounts: &[Account], cx: &App) -> String {
+    short_name_with(account, accounts, custom_label(account, cx).as_deref())
+}
+
+fn label_from(account: &Account, labels: &BTreeMap<String, String>) -> Option<String> {
+    labels
+        .get(account.id.profile())
+        .map(|label| label.trim())
+        .filter(|label| !label.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// The account's name in the switcher, where all are in view: its custom label
+/// when set, else the part of its email before the @, or after it where another
+/// account shares that.
+fn switcher_label(
+    account: &Account,
+    accounts: &[Account],
+    labels: &BTreeMap<String, String>,
+) -> String {
+    let custom = label_from(account, labels);
+    let shown = custom.clone().unwrap_or_else(|| name(account));
+    let other_shown = |other: &Account| label_from(other, labels).unwrap_or_else(|| name(other));
+    let same = |other: &&Account| other.id != account.id && other_shown(other) == shown;
     if accounts
         .iter()
         .filter(same)
         .any(|other| other.server == account.server)
     {
-        return format!("{full} · {}", account.id.profile());
+        return format!("{shown} · {}", account.id);
     }
     if accounts.iter().any(|other| same(&other)) {
-        return format!("{full} · {}", server_name(&account.server));
+        return format!("{shown} · {}", server_name(&account.server));
     }
-    let Some((local, domain)) = full.split_once('@').filter(|(local, _)| !local.is_empty()) else {
-        return full;
+    if let Some(custom) = custom {
+        return custom;
+    }
+    let others = || {
+        accounts
+            .iter()
+            .filter(|other| other.id != account.id)
+            .map(other_shown)
     };
-    if others().all(|other| other.split('@').next() != Some(local)) {
+    let Some((local, domain)) = shown.split_once('@').filter(|(local, _)| !local.is_empty()) else {
+        return shown;
+    };
+    if others().all(|other| other.split('@').next() != Some(local) && other != local) {
         local.to_string()
-    } else if others().all(|other| other.split_once('@').map(|(_, d)| d) != Some(domain)) {
+    } else if others()
+        .all(|other| other.split_once('@').map(|(_, d)| d) != Some(domain) && other != domain)
+    {
         domain.to_string()
     } else {
-        full
+        shown
     }
 }
 
@@ -471,29 +700,36 @@ pub fn switcher(
     if accounts.len() < 2 {
         return Vec::new();
     }
+    let labels = account_labels(cx);
     accounts
         .iter()
         .enumerate()
         .map(|(index, account)| {
             let id = gpui::ElementId::Name(format!("switch-{}", account.id.profile()).into());
             let full = name(account);
+            let custom = label_from(account, &labels);
             let closed = match account.state {
                 LockState::Unlocked => None,
                 LockState::Locked => Some(IconName::Lock),
                 LockState::SignedOut => Some(IconName::Identity),
             };
             let selected = shown == Some(&account.id);
-            let label = switcher_label(account, accounts);
-            // The tip names the account in full: its server too where
-            // another has its email.
-            let named = if label.contains(" · ") {
-                &label
-            } else {
-                &full
+            let label = switcher_label(account, accounts, &labels);
+            let avatar_name = custom.as_deref().unwrap_or(&full);
+            let named = match &custom {
+                Some(custom) if custom != &full => format!("{custom} ({full})"),
+                Some(custom) => custom.clone(),
+                None if label.contains(" · ") => label.clone(),
+                None => full.clone(),
             };
-            let tip = format!("{named}, {}", state(account));
+            let pin_tag = if crate::pin::covers(&account.id, cx) {
+                " · PIN"
+            } else {
+                ""
+            };
+            let tip = format!("{named}, {}{pin_tag}", state(account));
             let keys = KEYS.get(index).copied();
-            let button = account_button(id, &full, label, closed, selected, compact, cx)
+            let button = account_button(id, avatar_name, label, closed, selected, compact, cx)
                 .accessibility_label(tip.clone())
                 .with_tooltip(tip, keys, cx);
             let (choose, account) = (choose.clone(), account.id.clone());
@@ -560,30 +796,63 @@ pub fn menu<V: AccountMenu>(
     })
     .when_shown(move |mut menu, _, cx| {
         let accounts: Vec<Account> = Accounts::global(cx).read(cx).list().to_vec();
+        let current_account = accounts.iter().find(|account| account.id == current);
+        let unlocked_count = accounts
+            .iter()
+            .filter(|account| account.state == LockState::Unlocked)
+            .count();
+        let rows: Vec<_> = accounts
+            .iter()
+            .map(|account| {
+                let title = display_name(account, cx);
+                let detail = if crate::pin::covers(&account.id, cx) {
+                    format!("{} · PIN", state(account))
+                } else {
+                    state(account).to_string()
+                };
+                (account.id.clone(), title, detail)
+            })
+            .collect();
+        let sign_out_label = if current_account.is_some_and(|a| a.state == LockState::SignedOut) {
+            "Remove Account…"
+        } else {
+            "Sign Out…"
+        };
         owner.update(cx, |_, cx| {
-            for account in &accounts {
-                let name = name(account);
+            for (id, title, detail) in rows {
                 menu = menu.child(
                     menu_item(
-                        gpui::ElementId::Name(format!("account-{}", account.id.profile()).into()),
-                        name.clone(),
+                        gpui::ElementId::Name(format!("account-{}", id.profile()).into()),
+                        title.clone(),
                     )
-                    .leading(avatar(&name, cx))
-                    .detail(state(account))
-                    .checked(account.id == current)
-                    .on_click(choose(Request::Show(account.id.clone()), cx)),
+                    .leading(avatar(&title, cx))
+                    .detail(detail)
+                    .checked(id == current)
+                    .on_click(choose(Request::Show(id), cx)),
                 );
             }
-            menu.child(menu_separator(cx))
-                .child(
-                    menu_item("add-account", "Add Account…")
-                        .icon(IconName::Plus)
-                        .on_click(choose(Request::AddAccount, cx)),
-                )
-                .child(
-                    menu_item("sign-out", "Sign Out…")
-                        .on_click(choose(Request::SignOut(current.clone()), cx)),
-                )
+            menu = menu.child(menu_separator(cx));
+            if unlocked_count >= 2 {
+                menu = menu.child(
+                    menu_item("lock-all", "Lock All Accounts")
+                        .icon(IconName::Lock)
+                        .on_click(choose(Request::LockAll, cx)),
+                );
+            }
+            menu.child(
+                menu_item("manage-accounts", "Manage Accounts…")
+                    .icon(IconName::Gear)
+                    .on_click(choose(Request::ManageAccounts, cx)),
+            )
+            .child(
+                menu_item("add-account", "Add Account…")
+                    .icon(IconName::Plus)
+                    .on_click(choose(Request::AddAccount, cx)),
+            )
+            .child(
+                menu_item("sign-out", sign_out_label)
+                    .on_click(choose(Request::SignOut(current.clone()), cx)),
+            )
         })
     })
 }
@@ -658,9 +927,10 @@ mod tests {
             with_email("f", "kim@one.example"),
             with_email("g", "kim@one.example"),
         ];
+        let empty = BTreeMap::new();
         let labels: Vec<_> = accounts
             .iter()
-            .map(|account| switcher_label(account, &accounts))
+            .map(|account| switcher_label(account, &accounts, &empty))
             .collect();
         assert_eq!(
             labels,
@@ -682,12 +952,44 @@ mod tests {
         let home = account("alex.martin", LockState::Unlocked);
         let work = account("alex", LockState::Locked);
         assert_eq!(
-            short_name(&home, std::slice::from_ref(&home)),
+            short_name_with(&home, std::slice::from_ref(&home), None),
             "alex.martin"
         );
         assert_eq!(
-            short_name(&home, &[home.clone(), work]),
+            short_name_with(&home, &[home.clone(), work], None),
             "alex.martin@example.com"
         );
+        assert_eq!(
+            short_name_with(&home, std::slice::from_ref(&home), Some("  Privat  ")),
+            "Privat"
+        );
+    }
+
+    #[test]
+    fn ordering_and_custom_labels_work_with_disambiguation() {
+        let mut accounts = [
+            account("", LockState::Unlocked),
+            account("work", LockState::Locked),
+            account("admin", LockState::Locked),
+        ];
+        order_accounts(&mut accounts, &["admin".into(), String::new()]);
+        assert_eq!(
+            accounts
+                .iter()
+                .map(|a| a.id.profile().to_string())
+                .collect::<Vec<_>>(),
+            vec!["admin", "", "work"]
+        );
+
+        let labels = BTreeMap::from([
+            ("admin".into(), "Admin".into()),
+            (String::new(), "Team".into()),
+            ("work".into(), "Team".into()),
+        ]);
+        let shown: Vec<_> = accounts
+            .iter()
+            .map(|a| switcher_label(a, &accounts, &labels))
+            .collect();
+        assert_eq!(shown, ["Admin", "Team · (default)", "Team · work"]);
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::{GeneratorOptions, OtherRbw};
@@ -24,6 +25,10 @@ pub struct Preferences {
     /// The other `rbw` whose notice the person dismissed in the main
     /// window, which says nothing more until another is found.
     pub dismissed_rbw: Option<OtherRbw>,
+    /// Custom display names keyed by profile name (`""` for the default profile).
+    pub account_labels: BTreeMap<String, String>,
+    /// Preferred display order of account profile names.
+    pub account_order: Vec<String>,
 }
 
 /// Where a window is on the screen, in points, and whether it fills it.
@@ -64,6 +69,8 @@ impl Default for Preferences {
             sort: SortOrder::Name,
             window: None,
             dismissed_rbw: None,
+            account_labels: BTreeMap::new(),
+            account_order: Vec::new(),
         }
     }
 }

@@ -7,7 +7,7 @@ mod icons;
 mod json;
 mod process;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -230,6 +230,8 @@ impl RbwBackend {
                     path: other.path,
                     version: other.version,
                 }),
+                account_labels: saved.account_labels,
+                account_order: saved.account_order,
             })
             .unwrap_or(defaults))
     }
@@ -395,6 +397,10 @@ struct PreferencesJson {
     window: Option<WindowJson>,
     #[serde(default)]
     dismissed_rbw: Option<OtherRbwJson>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    account_labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    account_order: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1130,6 +1136,8 @@ impl Backend for RbwBackend {
                 path: other.path,
                 version: other.version,
             }),
+            account_labels: preferences.account_labels.clone(),
+            account_order: preferences.account_order.clone(),
         };
         {
             let _held = self.lock_preferences();
@@ -1340,5 +1348,33 @@ mod tests {
             let name = dir.file_name().unwrap().to_str().unwrap();
             assert!(name != "rbw" && !name.starts_with("rbw-"), "{name}");
         }
+    }
+
+    #[test]
+    fn account_labels_and_order_round_trip_and_default_on_older_files() {
+        let legacy: PreferencesJson =
+            serde_json::from_str(r#"{"clipboard_clear": 30, "website_icons": true}"#).unwrap();
+        assert!(legacy.account_labels.is_empty());
+        assert!(legacy.account_order.is_empty());
+
+        let saved = PreferencesJson {
+            clipboard_clear: Some(60),
+            website_icons: true,
+            generator: None,
+            menu_bar: Some(true),
+            list_share: None,
+            sort: None,
+            window: None,
+            dismissed_rbw: None,
+            account_labels: BTreeMap::from([
+                (String::new(), "Privat".into()),
+                ("work".into(), "Firma".into()),
+            ]),
+            account_order: vec!["work".into(), String::new()],
+        };
+        let encoded = serde_json::to_string(&saved).unwrap();
+        let decoded: PreferencesJson = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.account_labels, saved.account_labels);
+        assert_eq!(decoded.account_order, saved.account_order);
     }
 }

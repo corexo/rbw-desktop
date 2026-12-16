@@ -1014,7 +1014,7 @@ impl QuickPanel {
             .account
             .as_ref()
             .filter(|_| self.several_accounts)
-            .map(accounts::name);
+            .map(|account| accounts::display_name(account, cx));
         let empty = match (&self.items, searching) {
             (Load::Failed(error), _) => Some(backend::describe(error)),
             (Load::Ready(_), true) if self.shown.is_empty() => Some("No Results"),
@@ -1305,7 +1305,9 @@ impl QuickPanel {
         let touch_id = account
             .as_ref()
             .is_some_and(|account| account.touch_id_ready);
-        let name = account.as_ref().map(accounts::name);
+        let name = account
+            .as_ref()
+            .map(|account| accounts::display_name(account, cx));
         let unlock = button("panel-unlock")
             .label("Unlock…")
             .style(if touch_id {
@@ -1338,7 +1340,10 @@ impl QuickPanel {
     }
 
     fn render_signed_out(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let name = self.account.as_ref().map(accounts::name);
+        let name = self
+            .account
+            .as_ref()
+            .map(|account| accounts::display_name(account, cx));
         message(
             IconName::Identity,
             "You aren’t signed in",

@@ -199,8 +199,7 @@ impl SettingsWindow {
     fn make_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         match page {
             Page::General if self.general.is_none() => {
-                let store = self.store(window, cx);
-                self.general = Some(cx.new(|cx| GeneralPage::new(store, cx)));
+                self.general = Some(cx.new(GeneralPage::new));
             }
             Page::Accounts if self.accounts.is_none() => {
                 let store = self.store(window, cx);

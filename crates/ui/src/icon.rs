@@ -81,6 +81,7 @@ icons! {
     Terminal => "term",
     Text => "text",
     TouchId => "finger",
+    Up => "up",
     Warning => "warning",
     Window => "window",
 }

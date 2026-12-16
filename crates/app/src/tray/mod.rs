@@ -31,6 +31,7 @@ pub enum Event {
     Toggle(platform::Click),
     OpenVault,
     Lock,
+    LockAll,
     Quit,
     /// Something started or stopped showing the item.
     #[cfg(target_os = "linux")]
@@ -156,14 +157,19 @@ impl MenuBar {
         cx.notify();
     }
 
-    /// Lock is there while the account the windows show is unlocked.
+    /// Lock is enabled while the active account is unlocked, and Lock All
+    /// while any account is unlocked.
     fn follow_accounts(&mut self, cx: &mut Context<Self>) {
-        let unlocked = Accounts::global(cx)
-            .read(cx)
+        let accounts = Accounts::global(cx).read(cx);
+        let unlocked = accounts
             .current()
             .is_some_and(|account| account.state == LockState::Unlocked);
+        let any_unlocked = accounts
+            .list()
+            .iter()
+            .any(|account| account.state == LockState::Unlocked);
         if let Some(item) = &mut self.item {
-            item.set_can_lock(unlocked, cx);
+            item.set_lock_state(unlocked, any_unlocked, cx);
         }
     }
 
@@ -190,6 +196,15 @@ impl MenuBar {
                 cx.spawn(async move |_, cx| match locking.await {
                     Ok(()) => cx.update(accounts::refresh),
                     Err(error) => log::warn!("locking from the menu bar: {error}"),
+                })
+                .detach();
+            }
+            Event::LockAll => {
+                let locking = accounts::lock_all(cx);
+                cx.spawn(async move |_, _| {
+                    for (id, error) in locking.await {
+                        log::warn!("locking {id} from the menu bar: {error}");
+                    }
                 })
                 .detach();
             }
