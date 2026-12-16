@@ -6,6 +6,7 @@ mod context_menu;
 mod detail;
 mod editor;
 mod list;
+mod passkey;
 pub(crate) mod search_index;
 mod sidebar;
 mod totp;
@@ -165,17 +166,21 @@ impl Filter {
 pub(crate) struct Only {
     /// Logins with a verification code.
     pub code: bool,
+    /// Logins with a passkey.
+    pub passkey: bool,
     /// Items shared with the account through an organization.
     pub shared: bool,
 }
 
 impl Only {
     fn admits(self, item: &ItemSummary) -> bool {
-        (!self.code || item.has_code) && (!self.shared || item.organization.is_some())
+        (!self.code || item.has_code)
+            && (!self.passkey || !item.passkeys.is_empty())
+            && (!self.shared || item.organization.is_some())
     }
 
     fn any(self) -> bool {
-        self.code || self.shared
+        self.code || self.passkey || self.shared
     }
 }
 
@@ -203,6 +208,18 @@ impl Indexed {
         for text in summary.subtitle.iter().chain(&summary.websites) {
             search.push(APART);
             search.push_str(&text.to_lowercase());
+        }
+        for passkey in &summary.passkeys {
+            for text in [passkey.rp_id.as_str()]
+                .into_iter()
+                .chain(passkey.user_name.as_deref())
+            {
+                let text = text.trim();
+                if !text.is_empty() {
+                    search.push(APART);
+                    search.push_str(&text.to_lowercase());
+                }
+            }
         }
         let mut hasher = DefaultHasher::new();
         summary.id.hash(&mut hasher);
@@ -239,6 +256,8 @@ struct Holds {
     unfiled: bool,
     /// Logins with a verification code.
     codes: bool,
+    /// Logins with a passkey.
+    passkeys: bool,
     /// Items shared through an organization.
     shared: bool,
 }
@@ -253,6 +272,7 @@ impl Holds {
             }
             holds.unfiled |= item.folder.is_none();
             holds.codes |= item.has_code;
+            holds.passkeys |= !item.passkeys.is_empty();
             holds.shared |= item.organization.is_some();
         }
         holds
@@ -1643,15 +1663,28 @@ mod tests {
         let login = ItemSummary {
             subtitle: Some("Alex.Martin".into()),
             websites: vec!["https://Bank.example".into()],
+            passkeys: vec![rbw_desktop_core::Passkey {
+                rp_id: "Passkey.Example".into(),
+                user_name: Some("passkey-user".into()),
+                ..rbw_desktop_core::Passkey::default()
+            }],
             ..item("Bank", ItemKind::Login)
         };
         let login = Indexed::new(login);
-        for query in ["", "ban", "alex.m", "bank.example"] {
+        for query in [
+            "",
+            "ban",
+            "alex.m",
+            "bank.example",
+            "passkey.example",
+            "passkey-user",
+        ] {
             assert!(login.matches(query), "{query}");
         }
         assert!(!login.matches("github"));
         // Not across the end of one field and the start of the next.
         assert!(!login.matches("bankalex"));
+        assert!(!login.matches("examplepasskey-user"));
     }
 
     #[test]
@@ -1659,6 +1692,10 @@ mod tests {
         let items = index(vec![
             ItemSummary {
                 has_code: true,
+                passkeys: vec![rbw_desktop_core::Passkey {
+                    rp_id: "github.com".into(),
+                    ..rbw_desktop_core::Passkey::default()
+                }],
                 folder: Some(FolderId("travel".into())),
                 ..item("GitHub", ItemKind::Login)
             },
@@ -1669,7 +1706,7 @@ mod tests {
         ]);
         let holds = Holds::of(&items);
         assert_eq!(holds.kinds, [ItemKind::Login, ItemKind::Card]);
-        assert!(holds.codes && !holds.shared && !holds.unfiled);
+        assert!(holds.codes && holds.passkeys && !holds.shared && !holds.unfiled);
         // Sorted by name, each with a key of its own.
         assert_eq!(items[0].summary.name, "GitHub");
         assert_ne!(items[0].key, items[1].key);
@@ -1758,17 +1795,36 @@ mod tests {
             has_code: true,
             ..item("GitHub", ItemKind::Login)
         };
+        let with_passkey = ItemSummary {
+            passkeys: vec![rbw_desktop_core::Passkey {
+                rp_id: "github.com".into(),
+                ..rbw_desktop_core::Passkey::default()
+            }],
+            ..item("Google", ItemKind::Login)
+        };
         let shared = ItemSummary {
             organization: Some("family".into()),
             ..item("Netflix", ItemKind::Login)
         };
         let codes = Only {
             code: true,
+            passkey: false,
             shared: false,
         };
         assert!(codes.admits(&with_code) && !codes.admits(&shared));
+        let passkeys = Only {
+            passkey: true,
+            ..Only::default()
+        };
+        assert!(
+            passkeys.admits(&with_passkey)
+                && !passkeys.admits(&with_code)
+                && !passkeys.admits(&shared)
+                && passkeys.any()
+        );
         let both = Only {
             code: true,
+            passkey: false,
             shared: true,
         };
         assert!(!both.admits(&with_code) && !both.admits(&shared));

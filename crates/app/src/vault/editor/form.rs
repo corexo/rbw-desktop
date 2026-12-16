@@ -62,6 +62,9 @@ pub struct Texts {
     pub private_key: Secret,
     pub websites: Vec<WebsiteText>,
     pub fields: Vec<FieldText>,
+    /// Indices into the original login's `passkeys`, or `None` when
+    /// passkeys were not editable.
+    pub passkeys: Option<Vec<usize>>,
 }
 
 /// The fields, without the secrets: those of [`SECRETS`], the notes, the
@@ -89,6 +92,7 @@ impl fmt::Debug for Texts {
             .field("websites", &self.websites)
             // A hidden field's value is a secret, which hides itself.
             .field("fields", &self.fields)
+            .field("passkeys", &self.passkeys)
             .finish()
     }
 }
@@ -121,6 +125,7 @@ pub fn texts(data: &ItemData) -> Texts {
         values.insert(key, Secret::new(value));
     };
     let mut websites = vec![];
+    let mut passkeys = None;
     let mut private_key = Secret::default();
     match &data.content {
         ItemContent::Login(login) => {
@@ -136,6 +141,10 @@ pub fn texts(data: &ItemData) -> Texts {
                     uri: website.uri.clone(),
                 })
                 .collect();
+            passkeys = login
+                .passkeys
+                .as_ref()
+                .map(|list| (0..list.len()).collect());
         }
         ItemContent::Card(card) => {
             put(Key::Cardholder, &card.cardholder_name);
@@ -184,6 +193,7 @@ pub fn texts(data: &ItemData) -> Texts {
                 field: field.clone(),
             })
             .collect(),
+        passkeys,
     }
 }
 
@@ -212,6 +222,17 @@ pub fn apply(original: &ItemData, initial: &Texts, current: &Texts) -> ItemData 
             (&original.content, &mut data.content)
     {
         after.websites = websites(&before.websites, &current.websites);
+    }
+    if current.passkeys != initial.passkeys
+        && let (ItemContent::Login(before), ItemContent::Login(after)) =
+            (&original.content, &mut data.content)
+        && let (Some(before), Some(kept)) = (&before.passkeys, &current.passkeys)
+    {
+        after.passkeys = Some(
+            kept.iter()
+                .filter_map(|&index| before.get(index).cloned())
+                .collect(),
+        );
     }
     if current.fields != initial.fields {
         data.fields = current
@@ -318,9 +339,29 @@ fn parse_expiry(text: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use rbw_desktop_core::{Card, FieldValue, Identity, ItemKind, Login, SshKey, UriMatch};
+    use rbw_desktop_core::{
+        Card, FieldValue, Identity, ItemKind, Login, Passkey, SshKey, UriMatch,
+    };
 
     use super::*;
+
+    fn sample_passkey(credential_id: &str, private_key: &str) -> Passkey {
+        Passkey {
+            credential_id: credential_id.into(),
+            key_type: "public-key".into(),
+            key_algorithm: "ECDSA".into(),
+            key_curve: "P-256".into(),
+            private_key: Secret::new(private_key),
+            rp_id: "github.com".into(),
+            user_handle: Some("dXNlcg".into()),
+            user_name: Some("alex".into()),
+            counter: "0".into(),
+            rp_name: Some("GitHub".into()),
+            user_display_name: Some("Alex".into()),
+            discoverable: "true".into(),
+            creation_date: "2026-12-11T15:39:28Z".into(),
+        }
+    }
 
     fn login() -> ItemData {
         let mut data = ItemData::new(ItemKind::Login);
@@ -435,9 +476,60 @@ mod tests {
 
     #[test]
     fn an_item_saved_unchanged_is_the_same_item() {
-        for data in [login(), card(), identity(), ssh_key(), note()] {
+        let mut with_passkeys = login();
+        if let ItemContent::Login(login) = &mut with_passkeys.content {
+            login.passkeys = Some(vec![sample_passkey("cred-1", "passkey-private-secret")]);
+        }
+        for data in [
+            login(),
+            with_passkeys,
+            card(),
+            identity(),
+            ssh_key(),
+            note(),
+        ] {
             assert_eq!(edited(&data, |_| {}), data);
         }
+    }
+
+    #[test]
+    fn passkeys_are_removed_without_losing_remaining_ones() {
+        let pk1 = sample_passkey("cred-1", "secret-1");
+        let pk2 = sample_passkey("cred-2", "secret-2");
+        let mut data = login();
+        if let ItemContent::Login(login) = &mut data.content {
+            login.passkeys = Some(vec![pk1.clone(), pk2.clone()]);
+        }
+
+        // Editing another field leaves both passkeys (including private keys) untouched.
+        let renamed = edited(&data, |texts| {
+            texts.values.insert(Key::Name, "New Name".into());
+        });
+        let ItemContent::Login(renamed_login) = &renamed.content else {
+            panic!("a login");
+        };
+        assert_eq!(
+            renamed_login.passkeys.as_deref(),
+            Some(&[pk1, pk2.clone()][..])
+        );
+
+        // Removing the first passkey keeps the second with its private key.
+        let one_left = edited(&data, |texts| {
+            texts.passkeys.as_mut().unwrap().remove(0);
+        });
+        let ItemContent::Login(one_left_login) = &one_left.content else {
+            panic!("a login");
+        };
+        assert_eq!(one_left_login.passkeys.as_deref(), Some(&[pk2][..]));
+
+        // Removing all passkeys produces Some(vec![]).
+        let none_left = edited(&data, |texts| {
+            texts.passkeys.as_mut().unwrap().clear();
+        });
+        let ItemContent::Login(none_left_login) = &none_left.content else {
+            panic!("a login");
+        };
+        assert_eq!(none_left_login.passkeys.as_deref(), Some(&[][..]));
     }
 
     #[test]
@@ -591,12 +683,21 @@ mod tests {
     #[test]
     fn a_debug_print_shows_no_secret() {
         let mut data = login();
+        if let ItemContent::Login(login) = &mut data.content {
+            login.passkeys = Some(vec![sample_passkey("cred-1", "passkey-private-secret")]);
+        }
         data.fields.push(CustomField {
             name: "Member".into(),
             value: FieldValue::Text("4471".into()),
         });
         let printed = format!("{:?}", texts(&data));
-        for secret in ["pass phrase", "JBSW", "first line", "1234"] {
+        for secret in [
+            "pass phrase",
+            "JBSW",
+            "first line",
+            "1234",
+            "passkey-private-secret",
+        ] {
             assert!(!printed.contains(secret), "{secret} in {printed}");
         }
         for shown in ["Bank", "alex", "bank.example", "4471"] {

@@ -80,9 +80,9 @@ find a password, copy it and save a new one without reading anything.
   SSH keys) and by folder, "No Folder" included. Search as you type.
 * A menu next to the search field sorts the list by name, by last change
   or by recent use (remembered), and shows only the logins with a
-  verification code or only the items shared with the account. What it
-  shows only is written under the search field, with a button that shows
-  everything again.
+  verification code, only those with a passkey or only the items shared with
+  the account. What it shows only is written under the search field, with a
+  button that shows everything again.
 * The window opens where it was last, on the same display, at its size,
   unless no display shows that place any more.
 * The list takes a share of the window, which dragging its edge changes
@@ -94,7 +94,9 @@ find a password, copy it and save a new one without reading anything.
   of it, then the rest as it arrives. Content that is there doesn't fade;
   only what comes after a wait does. Nothing of the previous item stays.
   Passwords and other hidden fields reveal on request. Verification codes
-  count down live. Websites open in the browser.
+  count down live. Websites open in the browser. A login's saved passkeys
+  show with their account and creation date, and can be removed after
+  confirmation.
 * Create, edit and delete items; mark favourites; move between folders.
   The item's sheet shows what is being made at its top: the item's tile
   (its website's icon once the address is one with an icon kept, else
@@ -106,7 +108,8 @@ find a password, copy it and save a new one without reading anything.
   says how strong it is from the randomness its options hold; a typed
   one gets no score. Everything the item view shows can be edited, the
   less common fields behind "Add Field", whose menu says what each is
-  for; saving changes only what was changed. Cmd/Ctrl-S or
+  for; saving changes only what was changed. Saved passkeys also show in
+  the editor and can be removed there before saving. Cmd/Ctrl-S or
   Cmd/Ctrl-Return saves; Escape asks before throwing changes away. The
   sheet grows and shrinks with its fields, and scrolls inside once it is
   as tall as the window.
@@ -194,8 +197,8 @@ find a password, copy it and save a new one without reading anything.
   merged there: no installer or command line tool yet.
 * Attachments, Sends and organization administration are out of scope until
   rbw-ng supports them.
-* Passkeys only in the browser, through the extension: the app's windows
-  neither show nor remove them.
+* New passkeys are created only through the browser extension; the app's
+  windows show and remove saved passkeys.
 
 ## How it relates to rbw-ng
 

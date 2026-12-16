@@ -18,14 +18,15 @@ use gpui::{
     WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use rbw_desktop_core::{
-    AccountId, Error, FieldValue, Item, ItemContent, ItemId, ItemKind, ItemSummary, Secret,
-    VerificationCode,
+    AccountId, Error, FieldValue, Item, ItemContent, ItemId, ItemKind, ItemSummary, Passkey,
+    Secret, VerificationCode,
 };
 use rbw_desktop_ui::{
     ActiveTheme as _, ButtonStyle, IconName, Look, button, card, chrome, field_row, icon, motion,
     password_text, scroll_area, tile,
 };
 
+use super::passkey;
 use super::totp::{TotpEvent, TotpRow, code_row};
 use super::{EditItem, Part, VaultView};
 use crate::backend::{self, Load};
@@ -101,6 +102,9 @@ pub struct ItemDetail {
     favorite_task: Task<()>,
     load_task: Task<()>,
     prefetch_task: Task<()>,
+    /// The passkey being removed until the backend answers.
+    removing_passkey: Option<(ItemId, passkey::Target)>,
+    passkey_task: Task<()>,
     _icons: Subscription,
 }
 
@@ -124,6 +128,11 @@ impl Shape {
             ItemContent::Login(login) => {
                 hide(&mut login.password);
                 hide(&mut login.totp);
+                if let Some(passkeys) = &mut login.passkeys {
+                    for passkey in passkeys {
+                        passkey.private_key = Secret::default();
+                    }
+                }
             }
             ItemContent::Card(card) => {
                 hide(&mut card.number);
@@ -183,6 +192,12 @@ impl Shapes {
             if let Some(oldest) = self.order.pop_front() {
                 self.by_item.remove(&oldest);
             }
+        }
+    }
+
+    fn remove(&mut self, id: &ItemId) {
+        if self.by_item.remove(id).is_some() {
+            self.order.retain(|kept| kept != id);
         }
     }
 
@@ -282,6 +297,8 @@ impl ItemDetail {
             favorite_task: Task::ready(()),
             load_task: Task::ready(()),
             prefetch_task: Task::ready(()),
+            removing_passkey: None,
+            passkey_task: Task::ready(()),
             _icons: cx.observe(&Icons::global(cx), |_, _, cx| cx.notify()),
         }
     }
@@ -486,6 +503,202 @@ impl ItemDetail {
                 cx.notify();
             },
         );
+    }
+
+    /// Which passkeys to draw for the selected item, and whether the user can remove them.
+    fn passkeys_to_show<'a>(&'a self, summary: &'a ItemSummary) -> (&'a [Passkey], bool) {
+        match self.loaded() {
+            Some(Load::Ready(item)) => match &item.data.content {
+                ItemContent::Login(login) => match &login.passkeys {
+                    Some(passkeys) => (passkeys.as_slice(), item.editable),
+                    // `rbw` could not read every passkey completely: show them read-only so
+                    // an edit never drops an unreadable credential.
+                    None => (summary.passkeys.as_slice(), false),
+                },
+                _ => (&[], false),
+            },
+            Some(Load::Failed(_)) => (&[], false),
+            Some(Load::Loading) | None => {
+                if summary.reprompt {
+                    (&[], false)
+                } else if let Some(shape) = self.shape()
+                    && let ItemContent::Login(login) = &shape.item.data.content
+                    && let Some(passkeys) = &login.passkeys
+                {
+                    (passkeys.as_slice(), false)
+                } else {
+                    (summary.passkeys.as_slice(), false)
+                }
+            }
+        }
+    }
+
+    fn confirm_remove_passkey(
+        &mut self,
+        id: ItemId,
+        target: passkey::Target,
+        label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.removing_passkey.is_some() {
+            return;
+        }
+        let confirmation = rbw_desktop_ui::Confirmation {
+            title: label.map_or_else(
+                || "Remove this passkey?".into(),
+                |label| format!("Remove passkey for “{label}”?").into(),
+            ),
+            message:
+                "You won’t be able to sign in with it unless you register a new passkey on the website."
+                    .into(),
+            confirm: "Remove".into(),
+            destructive: true,
+        };
+        let detail = cx.entity().downgrade();
+        crate::alerts::confirm(confirmation, window, cx, move |window, cx| {
+            detail
+                .update(cx, |detail, cx| {
+                    detail.remove_passkey_confirmed(id, target, window, cx)
+                })
+                .ok();
+        });
+    }
+
+    fn remove_passkey_confirmed(
+        &mut self,
+        id: ItemId,
+        target: passkey::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.removing_passkey.is_some() {
+            return;
+        }
+        let Some(item) = self.item().filter(|item| item.id == id && item.editable) else {
+            return;
+        };
+        let mut data = item.data.clone();
+        let ItemContent::Login(login) = &mut data.content else {
+            return;
+        };
+        let Some(passkeys) = &mut login.passkeys else {
+            return;
+        };
+        if !passkey::remove_from(passkeys, &target) {
+            return;
+        }
+        self.removing_passkey = Some((id.clone(), target));
+        cx.notify();
+        let account = self.account.clone();
+        let changed = id.clone();
+        self.passkey_task = backend::request_network_in(
+            window,
+            cx,
+            move |backend| backend.edit_item(&account, &changed, &data),
+            move |this, result, _window, cx| {
+                this.removing_passkey = None;
+                match result {
+                    Ok(summary) => {
+                        this.shapes.remove(&id);
+                        vault_cache::invalidate(&this.account, cx);
+                        if this.selected_id() == Some(&id) {
+                            this.selected = Some(Arc::new(summary));
+                            this.touched(cx);
+                            this.reload(cx);
+                        }
+                        this.vault.update(cx, |vault, cx| vault.reload(cx)).ok();
+                    }
+                    Err(Error::RepromptRequired) => {
+                        if this.selected_id() == Some(&id) {
+                            this.relocked(id, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.vault
+                            .update(cx, |vault, cx| vault.show_error(&error, cx))
+                            .ok();
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Renders a login's passkeys as one card, with an inline Remove action when editable.
+    fn render_passkeys(&self, summary: &ItemSummary, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (passkeys, can_remove) = self.passkeys_to_show(summary);
+        if passkeys.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let colors = &theme.colors;
+        let small = theme.metrics.small_text_size;
+        let rows: Vec<AnyElement> = passkeys
+            .iter()
+            .enumerate()
+            .map(|(i, passkey)| {
+                let title = passkey::title(passkey);
+                let subtitle = passkey::subtitle(passkey);
+                let spoken = match &subtitle {
+                    Some(subtitle) => format!("{title}, {subtitle}"),
+                    None => title.clone(),
+                };
+                let value = div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(div().truncate().child(title.clone()))
+                    .when_some(subtitle, |d, subtitle| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .text_size(small)
+                                .text_color(colors.text_secondary)
+                                .child(subtitle),
+                        )
+                    });
+                let mut row = field_row(
+                    ElementId::Name(format!("passkey-{}-{i}", summary.id.0).into()),
+                    "Passkey",
+                    value,
+                )
+                .spoken_value(spoken);
+                if can_remove {
+                    let target = passkey::Target::of(i, passkey);
+                    let busy = self.removing_passkey.as_ref().is_some_and(
+                        |(removing_id, removing_target)| {
+                            *removing_id == summary.id && *removing_target == target
+                        },
+                    );
+                    let item_id = summary.id.clone();
+                    let label = passkey::dialog_label(passkey);
+                    row = row.action(
+                        button(ElementId::Name(
+                            format!("remove-passkey-{}-{i}", summary.id.0).into(),
+                        ))
+                        .label("Remove…")
+                        .style(ButtonStyle::Flat)
+                        .busy(busy)
+                        .accessibility_label(format!("Remove Passkey {title}"))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.confirm_remove_passkey(
+                                    item_id.clone(),
+                                    target.clone(),
+                                    label.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    );
+                }
+                row.into_any_element()
+            })
+            .collect();
+        Some(card().rows(rows).into_any_element())
     }
 
     /// The item asks for the master password again, as after it went
@@ -1203,17 +1416,18 @@ fn cards(item: &Item) -> Vec<Vec<Field>> {
 }
 
 impl ItemDetail {
-    /// The item's fields in their cards, the verification code in the
-    /// first. The cards from `arriving` on came with the item, after what
+    /// The item's fields in their cards: the verification code in the
+    /// first, followed by any passkeys, then websites, custom fields, and
+    /// notes. The cards from `arriving` on came with the item, after what
     /// the list knew of it: they fade in if they came after a wait.
     fn render_cards(
         &self,
+        summary: &ItemSummary,
         mut cards: Vec<Vec<Field>>,
         arriving: usize,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let code = self.render_code(cx);
-        let mut groups = vec![];
         let mut first: Vec<AnyElement> = if cards.is_empty() {
             vec![]
         } else {
@@ -1224,28 +1438,41 @@ impl ItemDetail {
                 .collect()
         };
         first.extend(code);
-        for rows in std::iter::once(first).chain(cards.into_iter().map(|fields| {
-            fields
-                .into_iter()
-                .map(|field| self.render_field(field, cx))
-                .collect()
-        })) {
-            if rows.is_empty() {
+
+        let mut built = Vec::new();
+        if !first.is_empty() {
+            built.push(card().rows(first).into_any_element());
+        }
+        if let Some(passkeys) = self.render_passkeys(summary, cx) {
+            built.push(passkeys);
+        }
+        for fields in cards {
+            if fields.is_empty() {
                 continue;
             }
-            let card = card().rows(rows);
-            groups.push(if groups.len() < arriving || !self.fields_fade {
-                card.into_any_element()
-            } else {
-                let id = self.selected_id().map_or("", |id| id.0.as_str());
-                motion::appear(
-                    ElementId::Name(format!("card-{id}-{}", groups.len()).into()),
-                    div().child(card),
-                )
-                .into_any_element()
-            });
+            let rows: Vec<AnyElement> = fields
+                .into_iter()
+                .map(|field| self.render_field(field, cx))
+                .collect();
+            built.push(card().rows(rows).into_any_element());
         }
-        groups
+
+        let id = self.selected_id().map_or("", |id| id.0.as_str());
+        built
+            .into_iter()
+            .enumerate()
+            .map(|(index, card)| {
+                if index < arriving || !self.fields_fade {
+                    card
+                } else {
+                    motion::appear(
+                        ElementId::Name(format!("card-{id}-{index}").into()),
+                        div().child(card),
+                    )
+                    .into_any_element()
+                }
+            })
+            .collect()
     }
 
     /// The selected item: its name from the list at once, then its fields,
@@ -1278,11 +1505,12 @@ impl ItemDetail {
                 .iter()
                 .filter(|fields| !fields.is_empty())
                 .count()
+                + usize::from(!summary.reprompt && !summary.passkeys.is_empty())
         } else {
             0
         };
         let content: Vec<AnyElement> = match fields {
-            Ok(cards) => self.render_cards(cards, known, cx),
+            Ok(cards) => self.render_cards(summary, cards, known, cx),
             Err(None) => match self.reprompt(window, cx) {
                 Some(reprompt) => return self.render_reprompt(summary, reprompt, icon, cx),
                 None => vec![
@@ -1644,5 +1872,278 @@ mod tests {
             website_host("smb://files.example/share"),
             "smb://files.example/share"
         );
+    }
+
+    fn sample_passkey(credential_id: &str, user_name: &str) -> Passkey {
+        Passkey {
+            credential_id: credential_id.into(),
+            key_type: "public-key".into(),
+            key_algorithm: "ECDSA".into(),
+            key_curve: "P-256".into(),
+            private_key: Secret::new("pkcs8-private-key-bytes"),
+            rp_id: "github.com".into(),
+            user_handle: Some("dXNlcg".into()),
+            user_name: Some(user_name.into()),
+            counter: "0".into(),
+            rp_name: Some("GitHub".into()),
+            user_display_name: Some(user_name.into()),
+            discoverable: "true".into(),
+            creation_date: "2026-12-11T15:39:28Z".into(),
+        }
+    }
+
+    #[test]
+    fn shape_strips_passkey_private_keys() {
+        let pk = sample_passkey("cred-1", "alex");
+        let login = item(ItemContent::Login(Login {
+            username: "alex".into(),
+            passkeys: Some(vec![pk.clone()]),
+            ..Login::default()
+        }));
+        let shape = Shape::of(&login);
+        let ItemContent::Login(masked) = &shape.item.data.content else {
+            unreachable!()
+        };
+        let stored = masked.passkeys.as_ref().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].private_key.is_empty());
+        assert_eq!(stored[0].rp_id, pk.rp_id);
+        assert_eq!(stored[0].user_name, pk.user_name);
+        assert_eq!(stored[0].creation_date, pk.creation_date);
+    }
+}
+
+#[cfg(all(test, feature = "headless-tests"))]
+mod headless_tests {
+    use super::*;
+    use rbw_desktop_core::{Backend, FakeBackend, ItemData, Login, Operation};
+
+    fn test_app(fake: &Arc<FakeBackend>) -> gpui::TestAppContext {
+        let test = gpui::TestAppContext::single();
+        test.update(|cx| {
+            rbw_desktop_ui::init(cx);
+            crate::backend::init(fake.clone(), cx);
+            crate::clipboard::init(cx);
+            crate::icons::init(cx);
+            crate::preferences::init(cx);
+            crate::vault_cache::init(cx);
+            crate::accounts::init(cx);
+            crate::vault::init(cx);
+        });
+        test
+    }
+
+    fn wait_until(cx: &mut gpui::VisualTestContext, mut ready: impl FnMut(&mut gpui::App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if cx.update(|_, cx| ready(cx)) {
+                cx.run_until_parked();
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background condition"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn sample_passkey(credential_id: &str, user_name: &str) -> Passkey {
+        Passkey {
+            credential_id: credential_id.into(),
+            key_type: "public-key".into(),
+            key_algorithm: "ECDSA".into(),
+            key_curve: "P-256".into(),
+            private_key: Secret::new(format!("secret-for-{credential_id}")),
+            rp_id: "github.com".into(),
+            user_handle: Some("dXNlcg".into()),
+            user_name: Some(user_name.into()),
+            counter: "0".into(),
+            rp_name: Some("GitHub".into()),
+            user_display_name: Some(user_name.into()),
+            discoverable: "true".into(),
+            creation_date: "2026-12-11T15:39:28Z".into(),
+        }
+    }
+
+    #[test]
+    fn passkey_display_and_removal_respect_permissions_and_reprompts() {
+        let fake = Arc::new(FakeBackend::empty());
+        let account_id = fake
+            .add_account(&rbw_desktop_core::Server::BitwardenCom, "alex@example.com")
+            .unwrap();
+        fake.unlock_now(&account_id);
+
+        let pk1 = sample_passkey("cred-1", "alex-one");
+        let pk2 = sample_passkey("cred-2", "alex-two");
+        let mut data = ItemData::new(ItemKind::Login);
+        data.name = "Passkey Login".into();
+        data.content = ItemContent::Login(Login {
+            username: "alex".into(),
+            passkeys: Some(vec![pk1.clone(), pk2.clone()]),
+            ..Login::default()
+        });
+        let created = fake.create_item(&account_id, &data).unwrap();
+
+        let mut test = test_app(&fake);
+        let mut detail_entity = None;
+        let (_root, cx) = test.add_window_view(|window, cx| {
+            let accounts = fake.accounts().unwrap();
+            let vault_view = cx.new(|cx| VaultView::new(accounts[0].clone(), accounts, window, cx));
+            detail_entity = Some(vault_view.read(cx).detail.clone());
+            gpui::base::Root::new(vault_view, window, cx)
+        });
+        let detail = detail_entity.unwrap();
+        cx.run_until_parked();
+        // `VaultView` initializes `detail` via `show_when_settled`, whose timer does not
+        // advance under `run_until_parked`; trigger an immediate reload here.
+        cx.update(|_, cx| {
+            detail.update(cx, |detail, cx| detail.reload(cx));
+        });
+        cx.run_until_parked();
+
+        // Removing one of two passkeys keeps the other (including its private key).
+        cx.update(|window, cx| {
+            detail.update(cx, |detail, cx| {
+                let summary = detail.selected().unwrap().clone();
+                let (shown, can_remove) = detail.passkeys_to_show(&summary);
+                assert_eq!(shown.len(), 2);
+                assert!(can_remove);
+                detail.remove_passkey_confirmed(
+                    summary.id.clone(),
+                    passkey::Target::of(0, &pk1),
+                    window,
+                    cx,
+                );
+            });
+        });
+        wait_until(cx, |cx| detail.read(cx).removing_passkey.is_none());
+
+        let stored = fake.item(&account_id, &created.id).unwrap();
+        let ItemContent::Login(login) = &stored.data.content else {
+            unreachable!()
+        };
+        assert_eq!(login.passkeys.as_deref(), Some(std::slice::from_ref(&pk2)));
+        assert_eq!(
+            login.passkeys.as_ref().unwrap()[0].private_key,
+            pk2.private_key
+        );
+
+        // Removing the last passkey writes `Some(vec![])` and clears it from ItemDetail.
+        cx.update(|window, cx| {
+            detail.update(cx, |detail, cx| {
+                let summary = detail.selected().unwrap().clone();
+                let (shown, can_remove) = detail.passkeys_to_show(&summary);
+                assert_eq!(shown.len(), 1);
+                assert!(can_remove);
+                detail.remove_passkey_confirmed(
+                    summary.id.clone(),
+                    passkey::Target::of(0, &pk2),
+                    window,
+                    cx,
+                );
+            });
+        });
+        wait_until(cx, |cx| detail.read(cx).removing_passkey.is_none());
+
+        let stored = fake.item(&account_id, &created.id).unwrap();
+        let ItemContent::Login(login) = &stored.data.content else {
+            unreachable!()
+        };
+        assert_eq!(login.passkeys.as_deref(), Some(&[][..]));
+        cx.update(|_, cx| {
+            let detail = detail.read(cx);
+            let summary = detail.selected().unwrap();
+            assert!(detail.passkeys_to_show(summary).0.is_empty());
+        });
+
+        // Verify reprompt-required during removal triggers `relocked` and hides passkeys before unlock.
+        let mut with_pk = stored.data.clone();
+        if let ItemContent::Login(login) = &mut with_pk.content {
+            login.passkeys = Some(vec![pk1.clone()]);
+        }
+        fake.edit_item(&account_id, &created.id, &with_pk).unwrap();
+        cx.update(|_, cx| {
+            let summary = fake.items(&account_id).unwrap().into_iter().next().unwrap();
+            detail.update(cx, |detail, cx| {
+                detail.show(Some(Arc::new(summary)), false, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        fake.fail(Operation::EditItem, Error::RepromptRequired);
+        cx.update(|window, cx| {
+            detail.update(cx, |detail, cx| {
+                let summary = detail.selected().unwrap().clone();
+                detail.remove_passkey_confirmed(
+                    summary.id.clone(),
+                    passkey::Target::of(0, &pk1),
+                    window,
+                    cx,
+                );
+            });
+        });
+        wait_until(cx, |cx| detail.read(cx).removing_passkey.is_none());
+        cx.update(|_, cx| {
+            let detail = detail.read(cx);
+            assert!(matches!(
+                detail.loaded(),
+                Some(Load::Failed(Error::RepromptRequired))
+            ));
+            let summary = detail.selected().unwrap();
+            assert!(detail.passkeys_to_show(summary).0.is_empty());
+        });
+
+        // Verify read-only, incomplete (`passkeys: None`), and `reprompt: true` visibility/permissions.
+        cx.update(|_, cx| {
+            detail.update(cx, |detail, _| {
+                let mut summary = ItemSummary {
+                    id: ItemId("ro".into()),
+                    kind: ItemKind::Login,
+                    name: "Read-only".into(),
+                    subtitle: None,
+                    websites: vec![],
+                    folder: None,
+                    organization: Some("org".into()),
+                    favorite: false,
+                    has_code: false,
+                    reprompt: false,
+                    editable: false,
+                    modified: None,
+                    passkeys: vec![Passkey {
+                        private_key: Secret::default(),
+                        ..pk1.clone()
+                    }],
+                };
+                let mut ro_item = Item {
+                    id: summary.id.clone(),
+                    data: with_pk.clone(),
+                    organization: Some("org".into()),
+                    favorite: false,
+                    editable: false,
+                    reprompt: false,
+                };
+                detail.selected = Some(Arc::new(summary.clone()));
+                detail.loaded = Some((summary.id.clone(), Load::Ready(ro_item.clone())));
+                assert_eq!(detail.passkeys_to_show(&summary).0.len(), 1);
+                assert!(!detail.passkeys_to_show(&summary).1);
+
+                // Incomplete (`login.passkeys == None`) shows summary passkeys read-only.
+                ro_item.editable = true;
+                if let ItemContent::Login(login) = &mut ro_item.data.content {
+                    login.passkeys = None;
+                }
+                summary.editable = true;
+                detail.loaded = Some((summary.id.clone(), Load::Ready(ro_item)));
+                assert_eq!(detail.passkeys_to_show(&summary).0.len(), 1);
+                assert!(!detail.passkeys_to_show(&summary).1);
+
+                // Reprompt item hides passkeys before unlock.
+                summary.reprompt = true;
+                detail.loaded = None;
+                assert!(detail.passkeys_to_show(&summary).0.is_empty());
+            });
+        });
     }
 }

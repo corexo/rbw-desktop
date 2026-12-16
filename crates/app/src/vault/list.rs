@@ -349,7 +349,8 @@ impl VaultView {
     fn sort_menu_items(&mut self, menu: Popover, cx: &mut Context<Self>) -> Popover {
         let order = Prefs::global(cx).read(cx).get().sort;
         let only = self.only;
-        let (has_codes, has_shared) = (self.holds.codes, self.holds.shared);
+        let (has_codes, has_passkeys, has_shared) =
+            (self.holds.codes, self.holds.passkeys, self.holds.shared);
         let sort =
             |id: &'static str, label: &'static str, choice: SortOrder, cx: &mut Context<Self>| {
                 menu_item(id, label)
@@ -387,16 +388,28 @@ impl VaultView {
                 SortOrder::RecentlyUsed,
                 cx,
             ))
-            .when(has_codes || has_shared || only.any(), |menu| {
-                menu.child(menu_separator(cx))
-                    .child(section_label("Show Only", cx))
-            })
+            .when(
+                has_codes || has_passkeys || has_shared || only.any(),
+                |menu| {
+                    menu.child(menu_separator(cx))
+                        .child(section_label("Show Only", cx))
+                },
+            )
             .when(has_codes || only.code, |menu| {
                 menu.child(show(
                     "only-code",
                     "With Verification Code",
                     only.code,
                     |only| only.code = !only.code,
+                    cx,
+                ))
+            })
+            .when(has_passkeys || only.passkey, |menu| {
+                menu.child(show(
+                    "only-passkey",
+                    "With Passkey",
+                    only.passkey,
+                    |only| only.passkey = !only.passkey,
                     cx,
                 ))
             })
@@ -470,6 +483,14 @@ impl VaultView {
                     "clear-only-code",
                     "With Verification Code",
                     |only| only.code = false,
+                    cx,
+                ))
+            })
+            .when(only.passkey, |d| {
+                d.child(chip(
+                    "clear-only-passkey",
+                    "With Passkey",
+                    |only| only.passkey = false,
                     cx,
                 ))
             })

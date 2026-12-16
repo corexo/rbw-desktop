@@ -18,6 +18,9 @@
 * The extension saves passkeys in the vault and signs in with them, the ones
   from Bitwarden too, and suggests them where a page asks. The private keys
   stay in the app, and when a PIN is set it verifies passkey requests.
+* Saved passkeys now show in the item view and item editor, where they can be
+  removed, and can be filtered in the vault list via "With Passkey" or found
+  through search.
 * Windows x64 preview: the app runs on real vaults with a native rbw-ng,
   shipped as one folder with `rbw.exe` and `rbw-agent.exe`, with its icon, the
   tray item and its panel, a start at sign-in, and one copy at a time. The command line tool
