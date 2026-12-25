@@ -78,6 +78,16 @@ actions!(
 
 const CONTEXT: &str = "Vault";
 
+const AUTO_SYNC: Duration = Duration::from_secs(5 * 60);
+const AUTO_SYNC_CHECK: Duration = Duration::from_secs(30);
+
+/// A missing timestamp or a clock that moved backwards needs a sync too.
+fn sync_due(last_sync: Option<SystemTime>, now: SystemTime) -> bool {
+    last_sync
+        .and_then(|last_sync| now.duration_since(last_sync).ok())
+        .is_none_or(|elapsed| elapsed >= AUTO_SYNC)
+}
+
 /// The item list's share of the room right of the sidebar, unless it was
 /// moved, and the most it can take.
 const LIST_SHARE: f32 = 0.4;
@@ -499,6 +509,7 @@ pub struct VaultView {
     last_sync: Option<SystemTime>,
     syncing: bool,
     sync_task: Task<()>,
+    _auto_sync: Task<()>,
     locking: bool,
     lock_task: Task<()>,
     /// The item being moved to the trash, until the backend answers.
@@ -605,6 +616,25 @@ impl VaultView {
             generator_task: Task::ready(()),
             syncing: false,
             sync_task: Task::ready(()),
+            _auto_sync: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AUTO_SYNC_CHECK).await;
+                    let checked = this.update(cx, |this, cx| {
+                        if !this.syncing
+                            && sync_due(this.last_sync, SystemTime::now())
+                            && this
+                                .window
+                                .update(cx, |_, window, _| window.is_visible())
+                                .unwrap_or(false)
+                        {
+                            this.start_sync(true, cx);
+                        }
+                    });
+                    if checked.is_err() {
+                        break;
+                    }
+                }
+            }),
             locking: false,
             lock_task: Task::ready(()),
             deleting: None,
@@ -650,6 +680,9 @@ impl VaultView {
             cx.defer_in(window, |this, window, cx| {
                 this.new_item(&NewItem, window, cx)
             });
+        }
+        if sync_due(this.last_sync, SystemTime::now()) {
+            this.start_sync(true, cx);
         }
         this
     }
@@ -1184,6 +1217,10 @@ impl VaultView {
     /// Syncs the vault, once at a time: another Sync while one runs waits
     /// for nothing.
     fn sync(&mut self, _: &Sync, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_sync(false, cx);
+    }
+
+    fn start_sync(&mut self, quiet: bool, cx: &mut Context<Self>) {
         if self.syncing {
             return;
         }
@@ -1193,11 +1230,12 @@ impl VaultView {
         self.sync_task = backend::request_network(
             cx,
             move |backend| backend.sync(&account),
-            |this, result, cx| {
+            move |this, result, cx| {
                 this.syncing = false;
                 match result {
                     Ok(()) => crate::accounts::refresh(cx),
-                    Err(error) => this.show_error(&error, cx),
+                    Err(error) if !quiet => this.show_error(&error, cx),
+                    Err(_) => {}
                 }
                 cx.notify();
             },
@@ -1572,6 +1610,39 @@ impl Render for VaultView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_is_due_without_a_previous_sync() {
+        assert!(sync_due(None, SystemTime::UNIX_EPOCH));
+    }
+
+    #[test]
+    fn a_recent_sync_is_not_due() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(600);
+        assert!(!sync_due(Some(now - Duration::from_secs(60)), now));
+    }
+
+    #[test]
+    fn an_old_sync_is_due() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(600);
+        assert!(sync_due(Some(now - Duration::from_secs(360)), now));
+    }
+
+    #[test]
+    fn sync_is_due_at_the_interval() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(600);
+        assert!(!sync_due(
+            Some(now - AUTO_SYNC + Duration::from_nanos(1)),
+            now
+        ));
+        assert!(sync_due(Some(now - AUTO_SYNC), now));
+    }
+
+    #[test]
+    fn a_future_sync_is_due() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(600);
+        assert!(sync_due(Some(now + Duration::from_secs(60)), now));
+    }
 
     pub(super) fn item(name: &str, kind: ItemKind) -> ItemSummary {
         ItemSummary {

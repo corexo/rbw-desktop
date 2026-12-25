@@ -132,7 +132,7 @@ find a password, copy it and save a new one without reading anything.
 * An item's menu moves it to a folder from a submenu, which opens when
   the pointer rests on Move to Folder, as native submenus do.
 * Escape empties the search, keeping the item chosen.
-* Sync runs in the background and on request.
+* While the vault shows, it syncs with the server when it opens and every 5 minutes, without a message when offline; Sync Now syncs at once.
 
 ### Generator
 

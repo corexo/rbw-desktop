@@ -1679,6 +1679,23 @@ mod tests {
     }
 
     #[test]
+    fn syncing_an_unlocked_account_advances_last_sync() {
+        let fake = unlocked();
+        let id = personal();
+        let before = fake.account(&id).unwrap().last_sync.unwrap();
+        let started = SystemTime::now();
+
+        fake.sync(&id).unwrap();
+
+        let account = fake.account(&id).unwrap();
+        let after = account.last_sync.unwrap();
+        assert_eq!(account.state, LockState::Unlocked);
+        assert!(after > before);
+        assert!(after >= started);
+        assert!(after <= SystemTime::now());
+    }
+
+    #[test]
     fn knobs() {
         let fake = unlocked();
         let id = personal();
