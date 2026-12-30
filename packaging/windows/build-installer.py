@@ -2,6 +2,8 @@
 
 import argparse
 import hashlib
+import os
+import stat
 from pathlib import Path
 import shutil
 import subprocess
@@ -43,6 +45,8 @@ def main():
         with zipfile.ZipFile(archive) as release:
             release.extractall(work)
         compiler = work / f'nsis-{VERSION}' / 'makensis.exe'
+        if os.name != 'nt':
+            compiler.chmod(compiler.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
         def compile_installer(source, installer):
             subprocess.run([compiler, '/V3', '/WX', f'/DAppVersion={app_version}',
