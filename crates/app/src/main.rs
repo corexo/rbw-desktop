@@ -7,6 +7,8 @@ mod alerts;
 mod autofill;
 #[cfg(windows)]
 mod autostart;
+#[cfg(any(windows, test))]
+mod autotype;
 mod backend;
 mod browser;
 mod clipboard;
@@ -62,8 +64,7 @@ actions!(
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    if browser::started_by_browser() {
-        browser::serve();
+    if browser::handle_launch() {
         return;
     }
 

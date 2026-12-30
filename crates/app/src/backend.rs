@@ -28,9 +28,29 @@ pub fn init(backend: Arc<dyn Backend>, cx: &mut App) {
     cx.set_global(Shared(backend));
 }
 
+pub(crate) fn supports_organizations(cx: &App) -> bool {
+    cx.try_global::<Shared>()
+        .is_some_and(|shared| shared.0.organization_admin().is_some())
+}
+
+pub(crate) fn supports_attachments(cx: &App) -> bool {
+    cx.try_global::<Shared>()
+        .is_some_and(|shared| shared.0.attachments().is_some())
+}
+
+pub(crate) fn supports_sends(cx: &App) -> bool {
+    cx.try_global::<Shared>()
+        .is_some_and(|shared| shared.0.sends().is_some())
+}
+
 pub(crate) fn supports_account_copy(cx: &App) -> bool {
     cx.try_global::<Shared>()
         .is_some_and(|shared| shared.0.supports_account_copy())
+}
+
+pub(crate) fn supports_account_move(cx: &App) -> bool {
+    cx.try_global::<Shared>()
+        .is_some_and(|shared| shared.0.supports_account_move())
 }
 
 /// Whether there is a backend to ask, which there isn't while rbw is
@@ -216,9 +236,13 @@ pub fn describe(error: &Error) -> &'static str {
         Error::Offline => "The server can't be reached. Check your connection.",
         Error::WrongServer => "There's no Bitwarden server at the account's address.",
         Error::Timeout => "rbw is taking too long to answer.",
+        Error::AgentIncompatible => "Update and restart rbw-agent to use this feature.",
         Error::RbwNotFound => "rbw isn't installed.",
         Error::RbwTooOld { .. } => "rbw needs updating.",
-        Error::TransferUnavailable => "This backend cannot copy complete records between accounts.",
+        Error::TransferUnavailable => "This selection contains data that cannot be copied safely.",
+        Error::TransferUnverified => {
+            "Copy not verified. The source is unchanged. Check the destination for partial copies before retrying."
+        }
         Error::FolderExists => "A folder with this name already exists in the destination account.",
         Error::NotFound => "This item no longer exists.",
         Error::Conflict => "The item changed on another device. Sync, then try again.",

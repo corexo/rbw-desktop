@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Fastwarden",
+  "version": "0.2.0",
+  "minimum_chrome_version": "127",
+  "description": "Fill in and save website logins with the Fastwarden desktop app on this computer.",
+  "icons": { "128": "icon.png" },
+  "permissions": ["nativeMessaging"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "worker.js" },
+  "content_scripts": [
+    { "matches": ["http://*/*", "https://*/*"], "js": ["content.js"], "run_at": "document_idle" }
+  ],
+  "action": {
+    "default_title": "Fastwarden",
+    "default_popup": "popup.html",
+    "default_icon": "icon.png"
+  },
+  "commands": {
+    "fill": {
+      "suggested_key": { "default": "Ctrl+Shift+L", "mac": "Command+Shift+L" },
+      "description": "Fill in the login for this page"
+    }
+  }
+}

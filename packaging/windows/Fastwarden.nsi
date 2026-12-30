@@ -7,6 +7,8 @@ Unicode true
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\Fastwarden"
 !define RUN "Software\Microsoft\Windows\CurrentVersion\Run"
 !define BROWSER "Software\Mozilla\NativeMessagingHosts\fastwarden"
+!define CHROME "Software\Google\Chrome\NativeMessagingHosts\fastwarden"
+!define EDGE "Software\Microsoft\Edge\NativeMessagingHosts\fastwarden"
 !define SHORTCUT "$SMPROGRAMS\Fastwarden.lnk"
 
 Name "Fastwarden ${AppVersion}"
@@ -104,6 +106,17 @@ Function un.onInit
   ${EndIf}
 FunctionEnd
 
+; Leave pointers to other installations and unrelated registry values alone.
+!macro unregister_browser location manifest
+  ReadRegStr $0 HKCU "${location}" ""
+  ${If} $0 == "$INSTDIR\${manifest}"
+    ClearErrors
+    DeleteRegValue HKCU "${location}" ""
+    IfErrors failed
+    DeleteRegKey /ifempty HKCU "${location}"
+  ${EndIf}
+!macroend
+
 Section "Uninstall"
   ; RegGetValueW: restrict to REG_SZ, and do not treat access errors as opt-out.
   ; Fastwarden's own Run command is at most 260 UTF-16 units (plus NUL).
@@ -122,18 +135,14 @@ Section "Uninstall"
   IfErrors failed
 
   delete_files:
-    ; A normal app launch also generates a browser manifest beside the app.
-    ; Remove only the pointer to this copy; leave other registrations alone.
-    ReadRegStr $0 HKCU "${BROWSER}" ""
-    ${If} $0 == "$INSTDIR\fastwarden.json"
-      ClearErrors
-      DeleteRegValue HKCU "${BROWSER}" ""
-      IfErrors failed
-      DeleteRegKey /ifempty HKCU "${BROWSER}"
-    ${EndIf}
+    !insertmacro unregister_browser "${BROWSER}" "fastwarden.json"
+    !insertmacro unregister_browser "${CHROME}" "fastwarden-chrome.json"
+    !insertmacro unregister_browser "${EDGE}" "fastwarden-edge.json"
     ClearErrors
     !insertmacro payload delete_file
     !insertmacro delete_file "" "fastwarden.json"
+    !insertmacro delete_file "" "fastwarden-chrome.json"
+    !insertmacro delete_file "" "fastwarden-edge.json"
     RMDir "$INSTDIR\browser-extension"
     ClearErrors
     Delete "${SHORTCUT}"

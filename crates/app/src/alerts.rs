@@ -125,7 +125,7 @@ pub fn confirm(
 
 /// Reports the user's choice and lets the originating request dismiss it.
 #[cfg(all(target_os = "macos", feature = "native-autofill"))]
-pub fn confirm_preview(
+pub fn confirm_autofill(
     confirmation: Confirmation,
     tag: Instant,
     window: &mut Window,
@@ -156,7 +156,7 @@ fn present_confirmation(
 }
 
 #[cfg(all(target_os = "macos", feature = "native-autofill"))]
-pub fn dismiss_preview(tag: Instant, window: &mut Window, cx: &mut App) {
+pub fn dismiss_autofill(tag: Instant, window: &mut Window, cx: &mut App) {
     if let Some(alerts) = Alerts::of(window, cx) {
         alerts.update(cx, |alerts, cx| {
             if alerts.dialog_tag == Some(tag) {
@@ -176,7 +176,7 @@ pub fn dismiss_preview(tag: Instant, window: &mut Window, cx: &mut App) {
     feature = "native-autofill",
     feature = "headless-tests"
 ))]
-pub(crate) fn preview_is_open(tag: Instant, window: &Window, cx: &App) -> bool {
+pub(crate) fn autofill_dialog_is_open(tag: Instant, window: &Window, cx: &App) -> bool {
     Alerts::of(window, cx).is_some_and(|alerts| alerts.read(cx).dialog_tag == Some(tag))
 }
 

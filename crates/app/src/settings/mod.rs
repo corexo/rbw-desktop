@@ -6,6 +6,7 @@
 mod about;
 mod accounts;
 mod general;
+mod organizations;
 mod ssh;
 mod store;
 

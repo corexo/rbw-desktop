@@ -561,7 +561,7 @@ impl MainWindow {
         } else {
             crate::autofill::cancel(expires, cx);
             alerts::toast(
-                "Open an unlocked vault window to preview Autofill.",
+                "Open an unlocked vault window to use Autofill.",
                 window,
                 cx,
             );
@@ -575,7 +575,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        alerts::dismiss_preview(expires, window, cx);
+        alerts::dismiss_autofill(expires, window, cx);
         if let Screen::Vault(view) = &self.screen {
             view.update(cx, |vault, cx| vault.finish_autofill(expires, window, cx));
         }
@@ -901,7 +901,7 @@ mod tests {
 
     #[cfg(all(target_os = "macos", feature = "native-autofill"))]
     #[test]
-    fn ending_the_preview_closes_its_open_dialog_and_restores_search_focus() {
+    fn ending_autofill_closes_its_open_dialog_and_restores_search_focus() {
         let fake = std::sync::Arc::new(FakeBackend::new());
         let id = fake.accounts().unwrap()[0].id.clone();
         fake.unlock_now(&id);
@@ -914,11 +914,11 @@ mod tests {
                 main.show_autofill(tag, window, cx);
                 window.focus(&main.focus, cx);
             });
-            alerts::confirm_preview(
+            alerts::confirm_autofill(
                 rbw_desktop_ui::Confirmation {
-                    title: "Synthetic preview".into(),
+                    title: "Synthetic Autofill".into(),
                     message: "No credentials".into(),
-                    confirm: "Prepare Target Check".into(),
+                    confirm: "Allow One Fill".into(),
                     destructive: false,
                 },
                 tag,
@@ -930,9 +930,9 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            assert!(alerts::preview_is_open(tag, window, cx));
+            assert!(alerts::autofill_dialog_is_open(tag, window, cx));
             main.update(cx, |main, cx| main.clear_autofill(tag, window, cx));
-            assert!(!alerts::preview_is_open(tag, window, cx));
+            assert!(!alerts::autofill_dialog_is_open(tag, window, cx));
             let Screen::Vault(vault) = &main.read(cx).screen else {
                 panic!("expected vault");
             };

@@ -219,11 +219,17 @@ pub fn lock(
     account: AccountId,
     cx: &App,
 ) -> impl FnOnce(&dyn Backend) -> Result<()> + Send + use<> {
+    #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+    let closing = crate::autofill::lock_requested(&account, cx);
     let keep = covers(&account, cx)
         || cx
             .try_global::<Pin>()
             .is_some_and(|pin| pin.joining.contains(&account));
     move |backend| {
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        if let Some(barrier) = &closing {
+            barrier.wait_for_started_write();
+        }
         // an rbw without --keep-session still locks
         if keep && backend.lock_keeping_session(&account).is_ok() {
             return Ok(());

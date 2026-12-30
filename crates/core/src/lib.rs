@@ -45,6 +45,9 @@ pub use item::{
 /// Minimum rbw-ng release supported by the Unix backend.
 pub const REQUIRED_RBW: &str = "1.19.0";
 pub use pin::{PinKey, PinStore};
+pub use rbw::attachments::{Attachment, Attachments};
+pub use rbw::organizations;
+pub use rbw::sends::{NewSend, SendBackend, SendContent, SendSummary};
 pub use rbw::{RBW_ENV, RbwBackend, format_time, pin_store, session_dir};
 pub use secret::Secret;
 pub use settings::{Preferences, SortOrder, WindowPlace};
@@ -57,18 +60,63 @@ pub enum TransferMode {
     Move,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferSelection<'a> {
+    Item(&'a str),
+    Folder(&'a str),
+}
+
+/// The exact source presented for confirmation. The real backend binds the
+/// selection, user, folder and all encrypted member records to the revision.
+#[derive(Clone)]
+pub struct TransferSnapshot {
+    pub owner: Account,
+    pub name: String,
+    pub count: usize,
+    revision: Option<String>,
+}
+
 pub trait Backend: Send + Sync {
+    /// Online organization administration, unavailable in the demo.
+    fn organization_admin(&self) -> Option<&dyn organizations::OrganizationAdmin> {
+        None
+    }
+
+    /// Online attachment operations, absent for local demo vaults.
+    fn attachments(&self) -> Option<&dyn Attachments> {
+        None
+    }
+
+    /// Online Send management, unavailable for demo vaults.
+    fn sends(&self) -> Option<&dyn SendBackend> {
+        None
+    }
+
     /// True only when the backend can transfer every supported record without
     /// dropping metadata that its ordinary item view does not expose.
     fn supports_account_copy(&self) -> bool {
         false
     }
 
+    /// Move also requires atomic, revision-checked removal of the source.
+    fn supports_account_move(&self) -> bool {
+        false
+    }
+
+    fn prepare_transfer(
+        &self,
+        _owner: &Account,
+        _selection: TransferSelection<'_>,
+    ) -> Result<TransferSnapshot> {
+        Err(Error::TransferUnavailable)
+    }
+
     /// Transfers the complete private item into the selected destination folder.
     fn transfer_item_between_accounts(
         &self,
         _mode: TransferMode,
-        _source: &Account,
+        _source: &TransferSnapshot,
         _item: &ItemId,
         _destination: &Account,
         _folder: Option<&FolderId>,
@@ -80,7 +128,7 @@ pub trait Backend: Send + Sync {
     fn transfer_folder_between_accounts(
         &self,
         _mode: TransferMode,
-        _source: &Account,
+        _source: &TransferSnapshot,
         _folder: &FolderId,
         _destination: &Account,
     ) -> Result<Folder> {

@@ -409,14 +409,14 @@ impl VaultView {
         let theme = cx.theme();
         let (height, fill) = (theme.metrics.toolbar_height, theme.colors.list);
         let title = if checking {
-            "Checking Target"
+            "Filling Password"
         } else {
-            "Target Check Ready"
+            "Autofill Ready"
         };
         let instruction = if checking {
-            "The preview checks the same window and field again."
+            "Checking the original password field before filling once."
         } else {
-            "Return to the same password field and press ⌘⇧⌥F again. The preview does not read or fill the password."
+            "Return to the same field. Press ⌘⇧⌥F again within 30 seconds of the first shortcut to fill once."
         };
         let toolbar = chrome::drag_region(
             "prepared-autofill-toolbar",
@@ -449,7 +449,7 @@ impl VaultView {
                     .child(instruction)
                     .child(
                         button("cancel-prepared-autofill")
-                            .label("Cancel Target Check")
+                            .label("Cancel Autofill")
                             .style(ButtonStyle::Normal)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dismiss_autofill(cx);
@@ -575,7 +575,7 @@ impl VaultView {
                                         .icon(IconName::Copy)
                                         .style(ButtonStyle::Flat)
                                         .accessibility_label(format!(
-                                            "Copy or move {} from {} to another account",
+                                            "Copy {} from {} to another account",
                                             item.name, name
                                         ))
                                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -611,7 +611,7 @@ impl VaultView {
                 div()
                     .px(px(12.))
                     .py(px(6.))
-                    .child(format!("Preview Autofill in {target}")),
+                    .child(format!("Choose a login for {target}")),
             )
         });
         let result = div()

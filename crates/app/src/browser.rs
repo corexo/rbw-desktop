@@ -1,14 +1,11 @@
-//! The browser extension's way to the vault: Zen (and Firefox) start this
-//! program through native messaging, with the extension's id among its
-//! arguments, and talk to it on its standard input and output. It answers
-//! with what rbw-agent has unlocked, so the browser asks for no password of
-//! its own. Only the extension named in the manifest written here can start
-//! it this way.
+//! The extension's native messaging host. The browser starts a new process
+//! which talks over standard input/output and uses rbw-agent's unlocked vaults.
 
+mod host;
 mod passkeys;
 
+pub use host::{handle_launch, register};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 
 use rbw_desktop_core::{
     AccountId, Backend, ItemContent, ItemData, ItemId, ItemKind, LockState, PinStore, Secret,
@@ -16,31 +13,28 @@ use rbw_desktop_core::{
 };
 use serde_json::{Value, json};
 
-/// The extension's id, in its manifest.json.
+/// The Gecko extension's id, in its manifest.json.
 pub const EXTENSION_ID: &str = "fastwarden@corexo.github.io";
-/// The native messaging host's name, which the extension asks for.
+/// The native messaging host's name, shared across browsers.
 const HOST: &str = "fastwarden";
 /// More than any message of the extension's.
 const MAX_MESSAGE: u32 = 1 << 20;
 
-/// Whether the browser started this program, to talk to the extension.
-pub fn started_by_browser() -> bool {
-    std::env::args()
-        .skip(1)
-        .any(|argument| argument == EXTENSION_ID)
-}
-
 /// Answers the extension until the browser closes the connection.
-pub fn serve() {
+fn serve(client: host::Client) {
     let backend = match rbw_desktop_core::RbwBackend::new() {
         Ok(backend) => Ok(backend),
         Err(error) => Err(error.to_string()),
     };
-    let pin = rbw_desktop_core::pin_store().ok();
+    let pin = match client {
+        host::Client::Gecko => rbw_desktop_core::pin_store().ok(),
+        host::Client::Chromium => None,
+    };
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     while let Some(request) = read_message(&mut input) {
         let answer = match &backend {
+            _ if !client.allows(&request) => json!({ "error": "request" }),
             Ok(backend) => answer_with_pin(backend, pin.as_ref(), &request),
             Err(error) => json!({ "error": "unavailable", "message": error }),
         };
@@ -359,81 +353,6 @@ fn host_and_port(uri: &str) -> Option<(String, u16)> {
 /// its private part: each site on github.io is a domain of its own.
 fn domain(host: &str) -> &str {
     psl::domain_str(host).unwrap_or(host)
-}
-
-/// Tells Zen and Firefox where this program is, for the extension. Call
-/// once at start; it changes nothing that is already so.
-pub fn register() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let manifest = json!({
-        "name": HOST,
-        "description": "Fastwarden",
-        "path": exe,
-        "type": "stdio",
-        "allowed_extensions": [EXTENSION_ID],
-    });
-    let manifest = serde_json::to_string_pretty(&manifest).unwrap_or_default();
-    for folder in manifest_folders(&exe) {
-        let file = folder.join(format!("{HOST}.json"));
-        let written = std::fs::read_to_string(&file).is_ok_and(|found| found == manifest)
-            || std::fs::create_dir_all(&folder)
-                .and_then(|()| std::fs::write(&file, &manifest))
-                .inspect_err(|error| {
-                    log::warn!(
-                        "telling the browser about the app, {}: {error}",
-                        file.display()
-                    );
-                })
-                .is_ok();
-        // the key too each time: it may have gone, or failed before
-        #[cfg(windows)]
-        if written {
-            registry(&file);
-        }
-        #[cfg(not(windows))]
-        let _ = written;
-    }
-}
-
-/// Where the browsers look for the manifest: on Windows beside the app,
-/// with the registry pointing at it.
-fn manifest_folders(exe: &Path) -> Vec<PathBuf> {
-    if cfg!(windows) {
-        return exe.parent().map(Path::to_path_buf).into_iter().collect();
-    }
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return vec![];
-    };
-    if cfg!(target_os = "macos") {
-        let support = home.join("Library/Application Support");
-        vec![
-            support.join("Mozilla/NativeMessagingHosts"),
-            support.join("zen/NativeMessagingHosts"),
-        ]
-    } else {
-        vec![
-            home.join(".mozilla/native-messaging-hosts"),
-            home.join(".zen/native-messaging-hosts"),
-        ]
-    }
-}
-
-#[cfg(windows)]
-fn registry(file: &Path) {
-    use std::os::windows::process::CommandExt as _;
-    let key = format!(r"HKCU\Software\Mozilla\NativeMessagingHosts\{HOST}");
-    let added = std::process::Command::new("reg")
-        .args(["add", &key, "/ve", "/t", "REG_SZ", "/f", "/d"])
-        .arg(file)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output();
-    match added {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => log::warn!("the browser's registry key: {}", output.status),
-        Err(error) => log::warn!("the browser's registry key: {error}"),
-    }
 }
 
 #[cfg(test)]

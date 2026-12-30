@@ -214,6 +214,13 @@ impl VaultView {
             Filter::Favorites,
             cx,
         ));
+        if self.across.is_none() && !self.autofill_active() && crate::backend::supports_sends(cx) {
+            rows.push(
+                nav_row("sends", IconName::Mail, "Send", false)
+                    .on_click(cx.listener(|this, _, window, cx| this.show_sends(window, cx)))
+                    .into_any_element(),
+            );
+        }
         if !kinds.is_empty() {
             rows.push(section_label("Types", cx).into_any_element());
         }
@@ -239,7 +246,7 @@ impl VaultView {
                                 .icon(IconName::Copy)
                                 .style(ButtonStyle::Flat)
                                 .accessibility_label(format!(
-                                    "Copy or move folder {} to another account",
+                                    "Copy folder {} to another account",
                                     folder.name
                                 ))
                                 .on_click(cx.listener(move |view, _, window, cx| {

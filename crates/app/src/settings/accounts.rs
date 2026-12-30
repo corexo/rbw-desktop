@@ -18,6 +18,7 @@ use rbw_desktop_ui::{
 };
 
 use super::general::duration_label;
+use super::organizations::Organizations;
 use super::store::Store;
 use crate::accounts::{self, Accounts, server_name};
 use crate::alerts;
@@ -44,6 +45,7 @@ struct LockAfter {
 pub struct AccountsPage {
     store: Entity<Store>,
     labels: HashMap<AccountId, LabelInput>,
+    organizations: HashMap<AccountId, Entity<Organizations>>,
     lock_after: HashMap<AccountId, LockAfter>,
     syncing: HashSet<AccountId>,
     locking: HashSet<AccountId>,
@@ -107,6 +109,7 @@ impl AccountsPage {
         let mut this = Self {
             store,
             labels: HashMap::new(),
+            organizations: HashMap::new(),
             lock_after: HashMap::new(),
             syncing: HashSet::new(),
             locking: HashSet::new(),
@@ -193,6 +196,20 @@ impl AccountsPage {
             .filter(|account| account.state != LockState::SignedOut)
             .map(|account| account.id.clone())
             .collect();
+        // The entity owns its directory data, pending confirmation and request.
+        // Drop all three on lock, sign-out or reuse of the profile name.
+        self.organizations.retain(|_, page| page.read(cx).current(cx));
+        if backend::supports_organizations(cx) {
+            let accounts = Accounts::global(cx).read(cx).list().to_vec();
+            for account in accounts {
+                if account.state != LockState::Unlocked || accounts::signing_out(&account.id, cx) {
+                    continue;
+                }
+                self.organizations
+                    .entry(account.id.clone())
+                    .or_insert_with(|| cx.new(|_| Organizations::new(account)));
+            }
+        }
         self.lock_after.retain(|id, _| ids.contains(id));
         for id in ids {
             let Some(timeout) = self.store.read(cx).get(&id).map(|s| s.lock_timeout) else {
@@ -914,6 +931,12 @@ impl AccountsPage {
                 })
                 .child(lock_entry.select.clone());
             card = card.row(setting_row("Lock after", None, control, cx));
+        }
+        if unlocked
+            && let Some(page) = self.organizations.get(&account.id)
+            && page.read(cx).current(cx)
+        {
+            card = card.row(page.clone());
         }
         let touch_id = self
             .store

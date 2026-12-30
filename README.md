@@ -51,10 +51,14 @@ Fastwarden is unofficial. Bitwarden, Inc. doesn't make it or endorse it.
   <img alt="The menu bar item's panel" src="docs/screenshots/macos-panel.png" height="330">
 </p>
 
-It doesn't do attachments, Sends or organization administration yet. Its
+Development preview: attachments, Sends, account copies and organization
+access controls require [matching backend changes](docs/INTEGRATION.md).
+The pinned backend does not yet include them. Its
 browser extension for Zen and Firefox, in `browser/zen`, fills in and saves
-logins and passkeys through the app (see docs/DEVELOPMENT.md). Windows has a preview build, without the command
-line tool.
+logins and passkeys through the app. A Chrome and Edge preview supports
+logins only and requires a desktop build configured for that extension ID;
+it is not yet listed in the stores. See [browser setup](docs/DEVELOPMENT.md#browser-extension).
+Windows has a preview build, without the command line tool.
 
 ## Install
 

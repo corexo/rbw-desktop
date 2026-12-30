@@ -199,12 +199,16 @@ find a password, copy it and save a new one without reading anything.
 ## What it does not do
 
 * No quick-access palette or global hotkey for now.
-* Browser autofill only in Zen and Firefox, through the extension in
-  `browser/zen`, loaded by hand: no store listing, no Chromium yet.
+* Zen and Firefox support logins and passkeys through `browser/zen`.
+  The Chrome and Edge preview supports logins only with a desktop build
+  configured for the extension ID. No store listing yet.
 * Windows is a preview from CI, on a fork of rbw-ng until its Windows port is
-  merged there: no installer or command line tool yet.
-* Attachments, Sends and organization administration are out of scope until
-  rbw-ng supports them.
+  merged there. The x64 workflow includes a per-user installer. No CLI link yet.
+  Auto-Type requires confirmation and only targets native password edits.
+* [Item attachments](ATTACHMENTS.md) require the matching rbw-ng and agent.
+  They are online only; external storage and large files are not supported.
+* [Sends, account copies and organization access](INTEGRATION.md) require
+  the matching backend changes. Real accounts cannot move entries.
 * New passkeys are created only through the browser extension; the app's
   windows show and remove saved passkeys.
 

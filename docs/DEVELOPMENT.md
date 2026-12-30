@@ -665,12 +665,12 @@ Escape in the vault empties the search, then leaves its field.
 
 `browser/zen` is a WebExtension for Zen and Firefox. It talks to the app
 through native messaging: the browser starts the app's own program with the
-extension's id among its arguments (`browser::started_by_browser`), and the
+extension's id among its arguments (`browser::handle_launch`), and the
 app then answers on its standard input and output instead of opening a
 window (`crates/app/src/browser.rs`). It answers with what rbw-agent has
 unlocked, so the browser needs no password of its own.
 
-The app writes the host manifest `fastwarden.json` at each start: on Windows
+For Gecko the app writes the host manifest `fastwarden.json` at each normal start: on Windows
 beside the app, with `HKCU\Software\Mozilla\NativeMessagingHosts\fastwarden`
 pointing at it; on macOS and Linux into the Mozilla and Zen folders. Only
 the extension `fastwarden@corexo.github.io` may start it.
@@ -696,6 +696,56 @@ goes to the browser. Passkeys are kept in Bitwarden's format, at most one
 made per login, since the official clients use only a login's first.
 `browser/test/passkeys.sh` runs all of it but Firefox itself.
 
+### Chrome and Edge (MV3 preview)
+
+Chrome and Edge 127+ use `browser/chromium/worker.js` and the shared login
+UI. Only top-level HTTP(S) pages are supported. Select a login from the
+popup or use Ctrl+Shift+L (Command+Shift+L on macOS, if not already bound).
+The extension can offer to save or update a submitted login. A navigation
+to another origin or a worker restart discards pending offers; submit again
+if one expires. Chromium passkeys stay with the browser. The Chromium native
+host accepts only hello and login requests, not passkey operations.
+
+1. `python3 browser/package.py` produces `target/packages/Fastwarden-Chromium.zip`
+   with the manifest at its root. Extract into a clean, stable directory;
+   `browser/chromium` alone lacks the shared files. In Developer mode at
+   `chrome://extensions` or `edge://extensions`, Load unpacked and note the
+   extension ID. Use disposable profiles and synthetic logins for development.
+2. Before building the **desktop** app, set `FASTWARDEN_CHROME_EXTENSION_ID`
+   and/or `FASTWARDEN_EDGE_EXTENSION_ID` to the corresponding public IDs
+   (exactly 32 lowercase letters a–p). These are compile-time settings, not
+   runtime overrides. A missing or malformed ID disables that registration
+   and origin. Never ship a local test ID. Start the new app normally once;
+   demo mode and a second instance do not register hosts.
+3. Each browser receives a separate `fastwarden` manifest with one exact
+   `chrome-extension://<id>/` in `allowed_origins`. Windows uses
+   `fastwarden-chrome.json` and `fastwarden-edge.json` beside the executable,
+   referenced by the default value of `HKCU\Software\Google\Chrome\NativeMessagingHosts\fastwarden`
+   and `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\fastwarden`, respectively.
+   On Linux the directories are `google-chrome/NativeMessagingHosts` and
+   `microsoft-edge/NativeMessagingHosts` under `$XDG_CONFIG_HOME` or `~/.config`;
+   on macOS `Google/Chrome/NativeMessagingHosts` and `Microsoft Edge/NativeMessagingHosts`
+   under `~/Library/Application Support`. Both use `fastwarden.json` there.
+   An old manifest alone cannot authorize an ID absent from this binary.
+
+**Checks before release.** `node --test browser/test/chromium.mjs` mocks
+Chrome and the native host. `python3 -B browser/test/test_chromium_package.py`
+checks the archive in memory. `cargo test --locked -p rbw-desktop browser::`
+covers registration, native messages and synthetic logins. Also smoke-test
+the actual signed extensions and matching desktop build on each OS, including
+locked/missing host, navigation, shortcut, save/update and Windows uninstall.
+
+**Store submission.** Use the same ZIP for separate draft listings in Chrome
+Web Store and Microsoft Edge Add-ons. Confirm both assigned IDs in the publisher
+dashboards, configure and distribute matching desktop builds before publication,
+and increase the extension version for updates. Supply store artwork, screenshots,
+support and privacy URLs, data-use declarations and reviewer setup instructions.
+Disclose HTTP(S) access for form detection and filling, and `nativeMessaging`
+for sending page URLs and login data (including submitted passwords for checking
+before a save prompt) to the local app. Saving writes to the configured vault.
+No store credentials, private signing material or remote code belong in the ZIP.
+Packaging neither signs nor submits an extension.
+
 ## Windows
 
 The Windows build is a preview. The `Windows x64` workflow builds the app for
@@ -720,8 +770,9 @@ cache folder. `crates/app/build.rs` puts `packaging/icon/fastwarden.ico`
 in the .exe, as resource 1, which GPUI's windows and the tray item use;
 only a build on Windows does, so a cross-compiled app has no tray item.
 
-Not on Windows yet: the command line tool's link, an installer and code
-signing.
+The Windows x64 workflow also prepares a per-user NSIS installer. Optional
+[Authenticode signing](../packaging/windows/signing.md) is a separate release
+step. The command line tool's link is not available on Windows yet.
 
 The core crate and rbw-ng cross-compile from Linux with
 `--target x86_64-pc-windows-gnu` (mingw-w64), which is enough to run
@@ -775,14 +826,12 @@ checked with `RBW_DESKTOP_THEME=macos-light` / `macos-dark` screenshots.
 On macOS, build and run with `cargo run --locked -p rbw-desktop --features native-autofill`. Quit any other Fastwarden instance before running the build so the shortcut goes to the test process. Keep an unlocked vault window open. macOS Accessibility permission must be granted to the process that runs Fastwarden. It checks the permission without opening or changing Settings.
 
 1. In Apple's Screen Sharing app, focus a writable native password field. Press **Command–Option–Shift–F**.
-2. Select an entry in Fastwarden. Its row shows which vault owns it. Choose **Prepare Target Check**. The ready screen shows the prepared entry, owner and destination. Use **Cancel Target Check** or Escape to end the request. Start again at step 1 to choose another entry.
-3. Return to the same field and press **Command–Option–Shift–F** again within 30 seconds of the first press. Fastwarden reports whether the target still matches.
+2. Select an entry in Fastwarden. Verify the account, entry and destination before confirming. **Cancel Autofill** or Escape cancels the request.
+3. Return to the original secure field and press **Command–Option–Shift–F** again within 30 seconds of the first press. This is a real password write, not just a target check. Use only a disposable test account for validation.
 
-The preview uses entry labels and never fetches a password. It runs read-only macOS Accessibility calls on a worker. The target must be the system copy of Screen Sharing. The focused window must report a `vnc://host[:port]` document and show the same hostname and any explicit port in its title. This requirement remains unverified with an actual Screen Sharing dialog.
+Fastwarden checks the system copy of Screen Sharing, the VNC document and window title, and the original secure Accessibility element. It attempts one write to that retained element, with no keyboard simulation, clipboard fallback or automatic retry. Accessibility cannot atomically bind the write to the checked focus or VNC peer. External account locks can also race the final check. Real Screen Sharing compatibility remains unverified. Keep this feature opt-in.
 
-The Accessibility setter has no way to bind a password write to the focus or VNC peer checked earlier. Fastwarden omits that write path. An Apple AuthenticationServices credential-provider extension can receive an OS-scoped request for a service. Such an extension requires its own engineering, entitlement and end-to-end testing. It would cover surfaces that use the system credential provider. [Apple credential-provider documentation](https://developer.apple.com/documentation/authenticationservices/ascredentialproviderviewcontroller/preparecredentiallist%28for%3A%29)
-
-The automated tests use fake vaults and synthetic field identities. They model delivery only for a hypothetical destination that binds the write to its identity.
+Test sources use fake vaults and synthetic field identities.
 
 ```sh
 cargo test --locked -p rbw-desktop --features native-autofill autofill

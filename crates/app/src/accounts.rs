@@ -349,7 +349,15 @@ pub fn sign_out(
             return;
         }
         let removing = id.clone();
-        let removed = backend::call(cx, move |backend| backend.remove_account(&removing));
+        #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+        let closing = crate::autofill::lock_requested(&removing, cx);
+        let removed = backend::call(cx, move |backend| {
+            #[cfg(all(target_os = "macos", feature = "native-autofill"))]
+            if let Some(barrier) = &closing {
+                barrier.wait_for_started_write();
+            }
+            backend.remove_account(&removing)
+        });
         // The window that asked hears of a failure if it is still open.
         let asked = window.window_handle();
         cx.spawn(async move |cx| {

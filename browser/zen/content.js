@@ -54,6 +54,9 @@
     const username = usernameFor(passwordField)?.value ?? "";
     const key = `${username}\n${passwordField.value}`;
     if (sent === key) return;
+    // Enter, click and submit can all fire for one action. Forget the pair
+    // next turn so a retry still works if the worker has lost the offer.
+    if (sent === null) setTimeout(() => { sent = null; }, 0);
     sent = key;
     browser.runtime.sendMessage({ type: "submitted", url: location.href, username, password: passwordField.value });
   }

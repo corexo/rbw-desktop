@@ -8,6 +8,7 @@ mod editor;
 mod list;
 mod passkey;
 pub(crate) mod search_index;
+mod sends;
 mod sidebar;
 mod totp;
 mod transfer;

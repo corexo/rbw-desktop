@@ -1,11 +1,12 @@
-//! Read-only verification of an explicitly chosen macOS accessibility field.
+//! Capture and single-use delivery to the original macOS accessibility element.
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::Destination;
+use super::{BoundDestination, Destination, WritePermit, checked_write};
+use rbw_desktop_core::Secret;
 
 use core_foundation::base::{CFType, CFTypeID, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -28,6 +29,7 @@ unsafe extern "C" {
         name: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementSetAttributeValue(element: AxRef, name: CFStringRef, value: CFTypeRef) -> i32;
     fn AXUIElementIsAttributeSettable(element: AxRef, name: CFStringRef, yes: *mut u8) -> i32;
 }
 
@@ -37,7 +39,6 @@ pub enum TargetError {
     Unsupported,
     Changed,
     Expired,
-    #[cfg(test)]
     Revoked,
     Failed,
 }
@@ -49,9 +50,8 @@ impl TargetError {
             Self::Unsupported => "Focus a supported native password field to use Autofill.",
             Self::Changed => "Autofill cancelled because the target changed.",
             Self::Expired => "Autofill expired. Start again in the target application.",
-            #[cfg(test)]
             Self::Revoked => "Autofill cancelled because the source account changed.",
-            Self::Failed => "The macOS destination check could not finish.",
+            Self::Failed => "Autofill could not confirm the result. Check the field.",
         }
     }
 }
@@ -237,6 +237,69 @@ impl Destination for NativeTarget {
     }
 }
 
+impl BoundDestination for NativeTarget {
+    fn deliver(
+        &self,
+        password: Secret,
+        expires: Instant,
+        permit: WritePermit,
+        now: impl Fn() -> Instant + Send + 'static,
+    ) -> Result<(), TargetError> {
+        if self.expires != expires {
+            return Err(TargetError::Changed);
+        }
+        self.on_capture(move |target| {
+            let name = CFString::new("AXValue");
+            checked_write(
+                expires,
+                &permit,
+                &now,
+                || target.validate(),
+                || {
+                    let saved = &target.0;
+                    if !is_target(saved.process.pid, &saved.window, &saved.field, expires)
+                        || !peer_unchanged(&saved.peer, window_peer(&saved.window).as_deref())
+                        || !attribute_true(&saved.field, "AXFocused")
+                        || running_target().as_ref() != Some(&saved.process)
+                    {
+                        return Err(TargetError::Changed);
+                    }
+                    if unsafe { AXIsProcessTrusted() } == 0 {
+                        return Err(TargetError::Permission);
+                    }
+                    let value = CFString::new(password.expose());
+                    // AX binds the setter to this retained element, not to the
+                    // VNC peer or focus atomically. Never redirect a write,
+                    // retry a possibly completed write, or submit the dialog.
+                    saved.set_once(expires, &permit, &now, |field| unsafe {
+                        AXUIElementSetAttributeValue(
+                            field.as_CFTypeRef(),
+                            name.as_concrete_TypeRef(),
+                            value.as_CFTypeRef(),
+                        )
+                    })
+                },
+            )
+        })
+    }
+}
+
+impl<E> Focus<E> {
+    fn set_once(
+        &self,
+        expires: Instant,
+        permit: &WritePermit,
+        now: impl FnOnce() -> Instant,
+        set_value: impl FnOnce(&E) -> i32,
+    ) -> Result<(), TargetError> {
+        let _grant = permit.claim(expires, now)?;
+        match set_value(&self.field) {
+            0 => Ok(()),
+            _ => Err(TargetError::Failed),
+        }
+    }
+}
+
 fn validate_focus<E: PartialEq>(saved: &Focus<E>, fresh: &Focus<E>) -> Result<(), TargetError> {
     (saved == fresh).then_some(()).ok_or(TargetError::Changed)
 }
@@ -250,9 +313,14 @@ fn running_target() -> Option<RunningTarget> {
     if !supported_app(&bundle, Some(&path)) {
         return None;
     }
+    let pid = app.processIdentifier();
+    let launch = app.launchDate()?.timeIntervalSinceReferenceDate();
+    if pid <= 0 || !launch.is_finite() || launch <= 0.0 {
+        return None;
+    }
     Some(RunningTarget {
-        pid: app.processIdentifier(),
-        start: app.launchDate()?.timeIntervalSinceReferenceDate().to_bits(),
+        pid,
+        start: launch.to_bits(),
     })
 }
 
@@ -335,25 +403,24 @@ fn visible_peer(document: &str, title: &str) -> Option<String> {
     {
         return None;
     }
-    let mut visible = false;
-    for token in
-        title.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_' | ':'))
+    // Do not accept a matching token embedded in a second address or a
+    // title naming multiple hosts. Unknown/localized formats fail closed.
+    let visible = title.strip_prefix("Connect to ").unwrap_or(title);
+    let (label, visible_port) = match visible.split_once(':') {
+        Some((label, number)) => (label, Some(parse_port(number)?)),
+        None => (visible, None),
+    };
+    if !label.eq_ignore_ascii_case(host)
+        || (document_names_port && visible_port.is_none())
+        || visible_port.is_some_and(|number| number != port)
     {
-        let (label, port_in_title) = token
-            .split_once(':')
-            .map_or((token, None), |(label, number)| (label, Some(number)));
-        if label.eq_ignore_ascii_case(host) {
-            if port_in_title.is_some_and(|number| parse_port(number) != Some(port)) {
-                return None;
-            }
-            visible |= !document_names_port || port_in_title.is_some();
-        }
+        return None;
     }
-    visible.then(|| format!("{}:{port}", host.to_ascii_lowercase()))
+    Some(format!("{}:{port}", host.to_ascii_lowercase()))
 }
 
 fn parse_port(port: &str) -> Option<u16> {
-    if port.is_empty() || port.len() > 5 || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+    if port.starts_with('0') || port.len() > 5 || !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     port.parse::<u16>().ok().filter(|&port| port != 0)
@@ -452,6 +519,8 @@ const HOTKEY_ID: HotKeyId = HotKeyId {
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     fn GetApplicationEventTarget() -> EventRef;
+    fn GetCurrentEventTime() -> f64;
+    fn GetEventTime(event: EventRef) -> f64;
     fn RegisterEventHotKey(
         code: u32,
         modifiers: u32,
@@ -464,7 +533,7 @@ unsafe extern "C" {
     fn InstallEventHandler(
         target: EventRef,
         handler: EventHandler,
-        event_count: usize,
+        event_count: u32,
         events: *const EventType,
         data: *mut c_void,
         handle: *mut EventRef,
@@ -484,11 +553,11 @@ unsafe extern "C" {
 pub struct Hotkey {
     hotkey: EventRef,
     handler: EventRef,
-    _signal: Box<UnboundedSender<()>>,
+    _signal: Box<UnboundedSender<Instant>>,
 }
 
 impl Hotkey {
-    pub fn register(sender: UnboundedSender<()>) -> Result<Self, i32> {
+    pub fn register(sender: UnboundedSender<Instant>) -> Result<Self, i32> {
         let mut signal = Box::new(sender);
         let mut handler = ptr::null_mut();
         let mut hotkey = ptr::null_mut();
@@ -557,8 +626,16 @@ unsafe extern "C" fn handle_hotkey(_: EventRef, event: EventRef, data: *mut c_vo
     if result != 0 || id != HOTKEY_ID {
         return EVENT_NOT_HANDLED;
     }
-    let sender = unsafe { &*data.cast::<UnboundedSender<()>>() };
-    let _ = sender.unbounded_send(());
+    // A release can sit in Carbon's queue while the confirmation is open.
+    // Use its occurrence time, not the later callback time, for consent.
+    let now = Instant::now();
+    let age = unsafe { GetCurrentEventTime() - GetEventTime(event) };
+    if let Ok(age) = Duration::try_from_secs_f64(age)
+        && let Some(released) = now.checked_sub(age)
+    {
+        let sender = unsafe { &*data.cast::<UnboundedSender<Instant>>() };
+        let _ = sender.unbounded_send(released);
+    }
     0
 }
 
@@ -573,7 +650,7 @@ mod tests {
 
     use rbw_desktop_core::{Backend, FakeBackend};
 
-    use super::super::{SourceGuard, WritePermit, checked_write};
+    use super::super::{WritePermit, checked_write};
 
     fn fixture(pid: i32, start: u64, window: u16, field: u16) -> Focus<u16> {
         Focus {
@@ -602,15 +679,41 @@ mod tests {
     }
 
     #[test]
+    fn only_the_retained_field_is_written_and_an_ax_error_is_not_retried() {
+        let saved = fixture(10, 20, 30, 40);
+        let fresh = fixture(10, 20, 30, 40);
+        let permit = WritePermit::default();
+        let expires = Instant::now() + Duration::from_secs(5);
+        let mut attempts = 0;
+        let result = checked_write(
+            expires,
+            &permit,
+            Instant::now,
+            || validate_focus(&saved, &fresh),
+            || {
+                saved.set_once(expires, &permit, Instant::now, |field| {
+                    assert!(std::ptr::eq(field, &saved.field));
+                    assert!(!std::ptr::eq(field, &fresh.field));
+                    attempts += 1;
+                    -1
+                })
+            },
+        );
+        assert_eq!(result, Err(TargetError::Failed));
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            saved.set_once(expires, &permit, Instant::now, |_| panic!("retry")),
+            Err(TargetError::Failed)
+        );
+    }
+
+    #[test]
     fn a_slow_worker_allows_source_revocation_before_writing() {
         let worker = Worker::new(|| ()).unwrap();
         let backend = FakeBackend::new();
         let accounts = backend.accounts().unwrap();
-        let guard = SourceGuard {
-            account: accounts[0].clone(),
-            permit: WritePermit::default(),
-        };
-        let job_permit = guard.permit.clone();
+        let permit = WritePermit::default();
+        let job_permit = permit.clone();
         let (entered, waiting) = mpsc::sync_channel(0);
         let (resume, blocked) = mpsc::sync_channel(0);
         let result = worker
@@ -634,14 +737,13 @@ mod tests {
         // source lock and revokes before the worker is allowed to continue.
         waiting.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        guard.lock_requested(&accounts[1].id);
+        assert!(permit.revoke_for(&accounts[0].id, &accounts[1].id).is_none());
         assert!(
-            guard
-                .permit
+            permit
                 .check(Instant::now() + Duration::from_secs(5), Instant::now())
                 .is_ok()
         );
-        guard.lock_requested(&accounts[0].id);
+        assert!(permit.revoke_for(&accounts[0].id, &accounts[0].id).is_some());
         resume.send(()).unwrap();
         assert_eq!(
             result.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -787,6 +889,10 @@ mod tests {
             "other.test",
             "not-synthetic.test",
             "synthetic.test.example",
+            "synthetic.test@other.test",
+            "Connect to synthetic.test, other.test",
+            "synthetic.test:05900",
+            "synthetic.test/other.test",
         ] {
             assert!(visible_peer("vnc://synthetic.test", title).is_none());
         }

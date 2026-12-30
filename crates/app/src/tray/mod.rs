@@ -30,6 +30,8 @@ pub enum Event {
     /// A click: the panel opens, or closes if it is open.
     Toggle(platform::Click),
     OpenVault,
+    #[cfg(windows)]
+    AutoType(Option<crate::autotype::Target>),
     Lock,
     LockAll,
     Quit,
@@ -183,6 +185,8 @@ impl MenuBar {
                 };
                 panel::toggle(anchor, cx);
             }
+            #[cfg(windows)]
+            Event::AutoType(target) => panel::open_auto_type(target, cx),
             Event::OpenVault => {
                 window::with_main_window(cx, |_, _, _| {});
                 cx.activate(true);

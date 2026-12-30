@@ -15,6 +15,10 @@ HKCU = winreg.HKEY_CURRENT_USER
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 ARP = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Fastwarden"
 BROWSER = r"Software\Mozilla\NativeMessagingHosts\fastwarden"
+CHROMIUM = {
+    r"Software\Google\Chrome\NativeMessagingHosts\fastwarden": "fastwarden-chrome.json",
+    r"Software\Microsoft\Edge\NativeMessagingHosts\fastwarden": "fastwarden-edge.json",
+}
 PAYLOAD = (
     "Fastwarden.exe",
     "rbw.exe",
@@ -130,7 +134,7 @@ def main():
     require(args.demo or os.environ.get('GITHUB_ACTIONS') == 'true', 'Use --demo outside disposable CI')
     shortcut = Path(os.environ['APPDATA']) / 'Microsoft/Windows/Start Menu/Programs/Fastwarden.lnk'
     require(not key_exists(ARP) and get_value(RUN, 'Fastwarden') is None and not shortcut.exists()
-            and (args.demo or not key_exists(BROWSER)),
+            and (args.demo or not any(key_exists(path) for path in (BROWSER, *CHROMIUM))),
             'Refusing to touch an existing Fastwarden installation or startup entry')
     run_key_existed = key_exists(RUN)
     token = uuid.uuid4().hex[:12]
@@ -171,6 +175,17 @@ def main():
                     # The demo does not register with the browser. Seed only
                     # the owned file; leave the developer's registry alone.
                     manifest.write_bytes(b'{"name":"fastwarden","test":true}')
+                else:
+                    # Even builds without store IDs must uninstall older registrations.
+                    for path, filename in CHROMIUM.items():
+                        pointer = program / filename
+                        if not pointer.exists():
+                            pointer.write_bytes(b'{"name":"fastwarden","test":true}')
+                        if not key_exists(path):
+                            with winreg.CreateKeyEx(HKCU, path, access=winreg.KEY_SET_VALUE) as key:
+                                winreg.SetValueEx(key, '', 0, winreg.REG_SZ, str(pointer))
+                        require(get_value(path, '') == (str(pointer), winreg.REG_SZ),
+                                'Unexpected Chromium native host pointer')
                 set_run('Fastwarden', command)
                 # Exercise a repair/upgrade in place with a pre-existing opt-in.
                 subprocess.run(install_cmd, executable=installer, check=True, timeout=90)
@@ -190,7 +205,8 @@ def main():
                 program.rmdir()
             require(not program.exists(), f'Uninstall left program files: {[p.name for p in program.iterdir()] if program.exists() else []}')
             if not args.demo:
-                require(not key_exists(BROWSER), 'Uninstall left the installed browser host registration')
+                require(not any(key_exists(path) for path in (BROWSER, *CHROMIUM)),
+                        'Uninstall left the installed browser host registration')
             require(not shortcut.exists(), 'Uninstall left a Start Menu shortcut')
             value = get_value(RUN, 'Fastwarden')
             if case == 'foreign':
@@ -214,9 +230,11 @@ def main():
                 delete_run('Fastwarden')
             if get_value(RUN, sentinel) == ('unchanged', winreg.REG_SZ):
                 delete_run(sentinel)
-            if not args.demo and get_value(BROWSER, '') == (str(manifest), winreg.REG_SZ):
-                with winreg.OpenKey(HKCU, BROWSER, access=winreg.KEY_SET_VALUE) as key:
-                    winreg.DeleteValue(key, '')
+            if not args.demo:
+                for path, filename in {BROWSER: manifest.name, **CHROMIUM}.items():
+                    if get_value(path, '') == (str(program / filename), winreg.REG_SZ):
+                        with winreg.OpenKey(HKCU, path, access=winreg.KEY_SET_VALUE) as key:
+                            winreg.DeleteValue(key, '')
             if not run_key_existed and key_exists(RUN):
                 with winreg.OpenKey(HKCU, RUN) as key:
                     empty = winreg.QueryInfoKey(key)[:2] == (0, 0)

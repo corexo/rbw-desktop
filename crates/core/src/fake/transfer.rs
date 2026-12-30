@@ -195,7 +195,9 @@ mod tests {
             let entry = note(&backend, source, None);
             backend.set_favorite(&source.id, &entry.id, true).unwrap();
             let unrelated = note(&backend, &accounts[1], None);
-            let snapshot = backend.account(&source.id).unwrap();
+            let snapshot = backend
+                .prepare_transfer(source, crate::TransferSelection::Item(&entry.id.0))
+                .unwrap();
             let mut expected = backend.item(&source.id, &entry.id).unwrap();
             let saved = backend
                 .transfer_item_between_accounts(
@@ -226,7 +228,9 @@ mod tests {
         let source = &accounts[0];
         let destination = &accounts[2];
         let entry = note(&backend, source, None);
-        let confirmed = backend.account(&source.id).unwrap();
+        let confirmed = backend
+            .prepare_transfer(source, crate::TransferSelection::Item(&entry.id.0))
+            .unwrap();
         let mut edited = backend.item(&source.id, &entry.id).unwrap().data;
         edited.name = "edited after confirmation".into();
         backend.edit_item(&source.id, &entry.id, &edited).unwrap();
@@ -253,7 +257,9 @@ mod tests {
         let destination = &accounts[2];
         let folder = backend.create_folder(&source.id, "Synthetic").unwrap();
         note(&backend, source, Some(&folder.id));
-        let confirmed = backend.account(&source.id).unwrap();
+        let confirmed = backend
+            .prepare_transfer(source, crate::TransferSelection::Folder(&folder.id.0))
+            .unwrap();
         let added = note(&backend, source, Some(&folder.id));
 
         assert_eq!(
@@ -278,9 +284,11 @@ mod tests {
         let destination = &accounts[1];
         let folder = backend.create_folder(&source.id, "Synthetic").unwrap();
         let first = note(&backend, source, Some(&folder.id));
-        let stale = backend.account(&source.id).unwrap();
+        let stale = backend
+            .prepare_transfer(source, crate::TransferSelection::Folder(&folder.id.0))
+            .unwrap();
         let second = note(&backend, source, Some(&folder.id));
-        let move_folder = |snapshot: &Account| {
+        let move_folder = |snapshot: &crate::TransferSnapshot| {
             backend.transfer_folder_between_accounts(
                 TransferMode::Move,
                 snapshot,
@@ -289,7 +297,9 @@ mod tests {
             )
         };
         assert_eq!(move_folder(&stale), Err(Error::Conflict));
-        let snapshot = backend.account(&source.id).unwrap();
+        let snapshot = backend
+            .prepare_transfer(source, crate::TransferSelection::Folder(&folder.id.0))
+            .unwrap();
         backend.fail(Operation::TransferBetweenAccounts, Error::Offline);
         assert_eq!(move_folder(&snapshot), Err(Error::Offline));
         backend.succeed(Operation::TransferBetweenAccounts);
@@ -328,7 +338,9 @@ mod tests {
         let destination = &accounts[2];
         let folder = backend.create_folder(&source.id, "Synthetic").unwrap();
         let entry = note(&backend, source, Some(&folder.id));
-        let snapshot = backend.account(&source.id).unwrap();
+        let snapshot = backend
+            .prepare_transfer(source, crate::TransferSelection::Folder(&folder.id.0))
+            .unwrap();
         let copied = backend
             .transfer_folder_between_accounts(
                 TransferMode::Copy,
@@ -376,7 +388,9 @@ mod tests {
         let source = &accounts[0];
         let destination = &accounts[2];
         let entry = note(&backend, source, None);
-        let snapshot = backend.account(&source.id).unwrap();
+        let snapshot = backend
+            .prepare_transfer(source, crate::TransferSelection::Item(&entry.id.0))
+            .unwrap();
         let copy = |target: &Account| {
             backend.transfer_item_between_accounts(
                 TransferMode::Copy,
@@ -434,7 +448,9 @@ mod tests {
                 ..Login::default()
             });
             let entry = backend.create_item(&source.id, &data).unwrap();
-            let snapshot = backend.account(&source.id).unwrap();
+            let snapshot = backend
+                .prepare_transfer(source, crate::TransferSelection::Item(&entry.id.0))
+                .unwrap();
             let mut expected = backend.item(&source.id, &entry.id).unwrap();
             let saved = backend
                 .transfer_item_between_accounts(mode, &snapshot, &entry.id, destination, None)

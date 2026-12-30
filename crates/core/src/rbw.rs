@@ -2,10 +2,14 @@
 //! process per call, `RBW_PROFILE` for the account, JSON in and out. The
 //! vault stays unlocked in each profile's `rbw-agent` between calls.
 
+pub(crate) mod attachments;
 mod command_line;
 mod icons;
 mod json;
+pub mod organizations;
 mod process;
+pub(crate) mod sends;
+mod transfer;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
@@ -35,6 +39,7 @@ const RECENT: usize = 20;
 
 pub struct RbwBackend {
     rbw: Rbw,
+    account_copy: bool,
     home: PathBuf,
     /// The command line tool, when the app runs its bundled `rbw`.
     command_line: Option<Link>,
@@ -78,6 +83,7 @@ impl RbwBackend {
                 .own()
                 .filter(|_| cfg!(unix))
                 .map(|own| Link::new(&folder, own)),
+            account_copy: transfer::supported(&rbw),
             rbw,
             home,
             preferences: dirs.config_dir().join("preferences.json"),
@@ -655,6 +661,75 @@ fn account_from(id: AccountId, status: StatusJson) -> Account {
 }
 
 impl Backend for RbwBackend {
+    fn supports_account_copy(&self) -> bool {
+        self.account_copy
+    }
+
+    fn prepare_transfer(
+        &self,
+        owner: &Account,
+        selection: crate::TransferSelection<'_>,
+    ) -> Result<crate::TransferSnapshot> {
+        self.preview_copy(owner, selection)
+    }
+
+    fn transfer_item_between_accounts(
+        &self,
+        mode: crate::TransferMode,
+        source: &crate::TransferSnapshot,
+        item: &ItemId,
+        destination: &Account,
+        folder: Option<&FolderId>,
+    ) -> Result<ItemSummary> {
+        let receipt = self.copy_between_accounts(
+            mode,
+            source,
+            crate::TransferSelection::Item(&item.0),
+            destination,
+            folder,
+        )?;
+        self.items(&destination.id)
+            .ok()
+            .and_then(|items| {
+                items.into_iter().find(|i| {
+                    i.id.0 == receipt.ids[0] && i.folder.as_ref() == folder && i.name == source.name
+                })
+            })
+            .ok_or(Error::TransferUnverified)
+    }
+
+    fn transfer_folder_between_accounts(
+        &self,
+        mode: crate::TransferMode,
+        source: &crate::TransferSnapshot,
+        folder: &FolderId,
+        destination: &Account,
+    ) -> Result<Folder> {
+        let receipt = self.copy_between_accounts(
+            mode,
+            source,
+            crate::TransferSelection::Folder(&folder.0),
+            destination,
+            None,
+        )?;
+        Ok(Folder {
+            id: FolderId(receipt.folder.ok_or(Error::TransferUnverified)?),
+            name: source.name.clone(),
+        })
+    }
+
+    fn organization_admin(&self) -> Option<&dyn organizations::OrganizationAdmin> {
+        Some(self)
+    }
+
+    fn attachments(&self) -> Option<&dyn crate::Attachments> {
+        Some(self)
+    }
+
+    fn sends(&self) -> Option<&dyn crate::SendBackend> {
+        Some(self)
+    }
+
     fn accounts(&self) -> Result<Vec<Account>> {
         match self.rbw.json::<Vec<ProfileStatusJson>, _>(
             None,

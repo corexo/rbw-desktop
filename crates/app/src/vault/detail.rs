@@ -8,6 +8,8 @@
 //! moment later and changes nothing on screen; only what arrives after a
 //! visible wait fades in.
 
+mod attachments;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -105,6 +107,7 @@ pub struct ItemDetail {
     /// The passkey being removed until the backend answers.
     removing_passkey: Option<(ItemId, passkey::Target)>,
     passkey_task: Task<()>,
+    attachments: attachments::State,
     _icons: Subscription,
 }
 
@@ -299,6 +302,7 @@ impl ItemDetail {
             prefetch_task: Task::ready(()),
             removing_passkey: None,
             passkey_task: Task::ready(()),
+            attachments: attachments::State::default(),
             _icons: cx.observe(&Icons::global(cx), |_, _, cx| cx.notify()),
         }
     }
@@ -433,6 +437,7 @@ impl ItemDetail {
     /// password being typed for it.
     fn forget_item_state(&mut self) {
         self.loaded = None;
+        self.attachments = attachments::State::default();
         self.revealed.clear();
         self.toggled.clear();
         self.pending_copy = None;
@@ -497,6 +502,7 @@ impl ItemDetail {
                         this.totp = None;
                         this._totp_events = None;
                         this.expiry_task = Task::ready(());
+                        this.attachments = attachments::State::default();
                         this.loaded = Some((id, Load::Failed(error)));
                     }
                 }
@@ -1457,6 +1463,7 @@ impl ItemDetail {
             built.push(card().rows(rows).into_any_element());
         }
 
+        built.extend(self.render_attachments(cx));
         let id = self.selected_id().map_or("", |id| id.0.as_str());
         built
             .into_iter()

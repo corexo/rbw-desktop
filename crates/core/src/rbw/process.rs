@@ -426,6 +426,7 @@ fn failure(stderr: &str) -> Failure {
 
 fn error_from(error: JsonError) -> Error {
     match error.code.as_str() {
+        "agent_incompatible" => Error::AgentIncompatible,
         "not_logged_in" => Error::NotSignedIn,
         "locked" => Error::Locked,
         "session_invalid" => Error::SessionInvalid,

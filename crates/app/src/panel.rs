@@ -4,6 +4,11 @@
 //! item; elsewhere it is a small window near the pointer, or centred. It shows the account the main window shows,
 //! and closes on Escape or when it loses the keyboard.
 
+#[cfg(windows)]
+mod auto_type;
+#[cfg(windows)]
+pub use auto_type::open_auto_type;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,9 +28,9 @@ use rbw_desktop_core::{
 };
 use rbw_desktop_ui::{
     ActiveTheme as _, ButtonStyle, COMPACT_ROW_HEIGHT, Highlight, IconName, ListPointer, ListRows,
-    Material, TileIcon, ToastSlot, backdrop, button, chrome, follow_pointer, icon, key_hint,
-    list_row, loading_rows, motion, scroll_area, scrollbar, search_field, section_label,
-    segmented_control, tile,
+    Material, TileIcon, ToastSlot, backdrop, button, chrome, field_error, follow_pointer, icon,
+    key_hint, list_row, loading_rows, motion, scroll_area, scrollbar, search_field, section_label,
+    segmented_control, text_field, tile,
 };
 
 use crate::CloseWindow;
@@ -148,6 +153,14 @@ pub fn toggle(anchor: Anchor, cx: &mut App) {
 }
 
 pub fn open(anchor: Anchor, cx: &mut App) {
+    open_with(anchor, cx, QuickPanel::new);
+}
+
+fn open_with(
+    anchor: Anchor,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut Context<QuickPanel>) -> QuickPanel,
+) {
     if !backend::ready(cx) || cx.global::<PanelWindow>().window.is_some() {
         return;
     }
@@ -155,9 +168,7 @@ pub fn open(anchor: Anchor, cx: &mut App) {
         app_id: Some(APP_ID.into()),
         ..chrome::panel_options(APP_NAME, SIZE, origin(anchor, cx), cx)
     };
-    match gpui::open_window(options, cx, |window, cx| {
-        cx.new(|cx| QuickPanel::new(window, cx))
-    }) {
+    match gpui::open_window(options, cx, |window, cx| cx.new(|cx| build(window, cx))) {
         Ok((handle, _)) => cx.global_mut::<PanelWindow>().window = Some(handle),
         Err(error) => log::error!("opening the panel: {error:#}"),
     }
@@ -250,6 +261,8 @@ enum Tab {
 }
 
 pub struct QuickPanel {
+    #[cfg(windows)]
+    auto_type: Option<auto_type::Step>,
     tab: Tab,
     search: Entity<InputState>,
     /// The account the main window shows, which the panel follows.
@@ -281,6 +294,13 @@ pub struct QuickPanel {
     /// does.
     unlocking: bool,
     unlock_task: Task<()>,
+    /// The PIN of a locked account, entered here in place of opening the
+    /// main window.
+    pin: Entity<InputState>,
+    /// What went wrong with the last PIN, shown under the field.
+    pin_problem: Option<SharedString>,
+    pin_busy: bool,
+    pin_task: Task<()>,
     locking: bool,
     /// Made when its tab is first shown.
     generator: Option<Entity<Generator>>,
@@ -303,6 +323,7 @@ impl QuickPanel {
         #[cfg(target_os = "macos")]
         window.set_native_titlebar_visibility(false);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let pin = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("PIN"));
         let accounts = Accounts::global(cx);
         let subscriptions = vec![
             cx.subscribe_in(
@@ -311,6 +332,19 @@ impl QuickPanel {
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => this.refilter(cx),
                     InputEvent::PressEnter { .. } => this.copy_main(window, cx),
+                    InputEvent::Focus | InputEvent::Blur => {}
+                },
+            ),
+            cx.subscribe_in(
+                &pin,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_pin(window, cx),
+                    InputEvent::Change => {
+                        if this.pin_problem.take().is_some() {
+                            cx.notify();
+                        }
+                    }
                     InputEvent::Focus | InputEvent::Blur => {}
                 },
             ),
@@ -336,6 +370,8 @@ impl QuickPanel {
         })
         .detach();
         let mut this = Self {
+            #[cfg(windows)]
+            auto_type: None,
             tab: Tab::Passwords,
             search,
             account: None,
@@ -353,6 +389,10 @@ impl QuickPanel {
             asking: None,
             unlocking: false,
             unlock_task: Task::ready(()),
+            pin,
+            pin_problem: None,
+            pin_busy: false,
+            pin_task: Task::ready(()),
             locking: false,
             generator: None,
             focus: cx.focus_handle(),
@@ -370,7 +410,17 @@ impl QuickPanel {
         this
     }
 
+    fn is_auto_type(&self) -> bool {
+        #[cfg(windows)]
+        return self.auto_type.is_some();
+        #[cfg(not(windows))]
+        false
+    }
+
     fn close(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        if self.is_auto_type() {
+            self.copy_task = Task::ready(());
+        }
         window.remove_window();
     }
 
@@ -406,6 +456,10 @@ impl QuickPanel {
             .as_ref()
             .zip(account.as_ref())
             .is_some_and(|(before, now)| crate::accounts::same_unlocked_profile(before, now));
+        if self.is_auto_type() && (!same_owner || unlocked != self.loaded) {
+            self.close(window, cx);
+            return;
+        }
         if unlocked != self.loaded || (was_unlocked && !same_owner) {
             if !same_owner || !was_unlocked {
                 self.forget_account(window, cx);
@@ -431,13 +485,29 @@ impl QuickPanel {
         if self.loaded.is_some() && (!was_unlocked || !same_owner) && self.tab == Tab::Passwords {
             self.focus_search(window, cx);
         }
-        // The search field goes with the vault: the keyboard stays in the
-        // panel, for its keys.
-        if self.loaded.is_none() && was_unlocked {
-            window.focus(&self.focus, cx);
+        // The field a locked account unlocks with goes with the account:
+        // its PIN here, when one unlocks it, else the panel keeps the
+        // keyboard for its keys.
+        let owner_changed =
+            self.account.as_ref().map(|account| &account.id) != account.as_ref().map(|a| &a.id);
+        if self.loaded.is_none() && (was_unlocked || owner_changed) {
+            self.focus_unlock(account.as_ref(), window, cx);
         }
         self.account = account;
         cx.notify();
+    }
+
+    /// Gives the keyboard to the PIN field when `account` is locked and
+    /// its PIN unlocks it; otherwise to the panel itself.
+    fn focus_unlock(&mut self, account: Option<&Account>, window: &mut Window, cx: &mut Context<Self>) {
+        let with_pin = account.is_some_and(|account| {
+            account.state == LockState::Locked && crate::pin::covers(&account.id, cx)
+        });
+        if with_pin {
+            self.pin.update(cx, |pin, cx| pin.focus(window, cx));
+        } else {
+            window.focus(&self.focus, cx);
+        }
     }
 
     /// Forgets the account shown, which locked or gave its place to another.
@@ -455,6 +525,10 @@ impl QuickPanel {
         }
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
+        self.pin_problem = None;
+        self.pin_busy = false;
+        self.pin
+            .update(cx, |pin, cx| pin.set_value("", window, cx));
         self.items = Load::Loading;
         self.recent.clear();
         self.shown.clear();
@@ -481,7 +555,11 @@ impl QuickPanel {
                 if let Ok((recent, icons)) = result {
                     Icons::global(cx).update(cx, |known, cx| known.insert_cached(icons, cx));
                     this.recent = recent;
-                    this.refilter(cx);
+                    // Auto-Type never shows recents. Refiltering would move
+                    // the selected login back to row 0.
+                    if !this.is_auto_type() {
+                        this.refilter(cx);
+                    }
                 }
             },
         );
@@ -577,13 +655,15 @@ impl QuickPanel {
             .ready()
             .map(|items| items.as_slice())
             .unwrap_or_default();
-        self.shown = if query.is_empty() {
+        let auto_type = self.is_auto_type();
+        self.shown = if query.is_empty() && !auto_type {
             self.recent.clone()
         } else {
             items
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| item.matches(query))
+                .filter(|(_, item)| !auto_type || item.summary.kind == ItemKind::Login)
+                .filter(|(_, item)| query.is_empty() || item.matches(query))
                 .map(|(index, _)| index)
                 .collect()
         };
@@ -700,6 +780,13 @@ impl QuickPanel {
         let Some(account) = self.account_id().filter(|_| self.loaded.is_some()) else {
             return;
         };
+        #[cfg(windows)]
+        if self.is_auto_type() {
+            if part == Part::Password {
+                self.confirm_auto_type(item, window, cx);
+            }
+            return;
+        }
         let (requested, asked) = (item.id.clone(), account.clone());
         self.copy_task = backend::request_in(
             window,
@@ -897,6 +984,48 @@ impl QuickPanel {
         );
     }
 
+    /// Unlocks the shown account with the PIN typed here, in place of
+    /// opening the main window. A wrong PIN or an error empties the field
+    /// for the next try and says so under it.
+    fn submit_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pin_busy {
+            return;
+        }
+        let Some(account) = self.account_id().filter(|id| {
+            self.account
+                .as_ref()
+                .is_some_and(|account| account.state == LockState::Locked)
+                && crate::pin::covers(id, cx)
+        }) else {
+            return;
+        };
+        let secret = Secret::new(self.pin.read(cx).value().to_string());
+        if secret.is_empty() {
+            return;
+        }
+        self.pin_busy = true;
+        self.pin_problem = None;
+        cx.notify();
+        let unlocking = crate::pin::unlock(secret, cx);
+        self.pin_task = cx.spawn_in(window, async move |this, cx| {
+            let result = unlocking.await;
+            this.update_in(cx, |this, window, cx| {
+                this.pin_busy = false;
+                let covered = crate::pin::covers(&account, cx);
+                let outcome = crate::lock::unlock_outcome(result, &account, covered);
+                // A wrong PIN or an error empties the field; the accounts
+                // refresh on success replaces this screen either way.
+                this.pin
+                    .update(cx, |pin, cx| pin.set_value("", window, cx));
+                this.pin_problem = outcome.err().and_then(|error| crate::lock::unlock_problem(&error));
+                this.pin
+                    .update(cx, |pin, cx| pin.focus(window, cx));
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
     /// Shows another account, here and in the main window.
     fn show_account(&mut self, id: AccountId, cx: &mut Context<Self>) {
         Accounts::global(cx).update(cx, |accounts, cx| {
@@ -1005,7 +1134,9 @@ impl QuickPanel {
         let theme = cx.theme();
         let dim = theme.colors.text_secondary;
         let searching = !self.search.read(cx).value().trim().is_empty();
-        let heading = if searching {
+        let heading = if self.is_auto_type() {
+            "Logins"
+        } else if searching {
             "Results"
         } else {
             "Recently used"
@@ -1018,9 +1149,11 @@ impl QuickPanel {
         let empty = match (&self.items, searching) {
             (Load::Failed(error), _) => Some(backend::describe(error)),
             (Load::Ready(_), true) if self.shown.is_empty() => Some("No Results"),
-            (Load::Ready(_), false) if self.shown.is_empty() => {
-                Some("The items you copy or open show here.")
-            }
+            (Load::Ready(_), false) if self.shown.is_empty() => Some(if self.is_auto_type() {
+                "No logins"
+            } else {
+                "The items you copy or open show here."
+            }),
             _ => None,
         };
         let hint = self.render_hint(cx);
@@ -1030,7 +1163,9 @@ impl QuickPanel {
             .flex()
             .flex_col()
             .child(div().flex().child(search_field(&self.search)))
-            .children(self.render_switcher(cx).map(|switcher| switcher.pt(px(8.))))
+            .when(!self.is_auto_type(), |d| {
+                d.children(self.render_switcher(cx).map(|switcher| switcher.pt(px(8.))))
+            })
             .child(
                 div()
                     .flex()
@@ -1119,7 +1254,7 @@ impl QuickPanel {
         let icon = icons::icon(account, item, cx);
         let copied = self.copied.is(&item.id);
         // They fade in with the selection, rather than pop.
-        let actions = selected.then(|| {
+        let actions = (selected && !self.is_auto_type()).then(|| {
             motion::appear(
                 ("panel-actions", key),
                 div().flex().child(self.render_row_actions(item, cx)),
@@ -1143,7 +1278,15 @@ impl QuickPanel {
                         self.highlight_at - position as f32,
                         COMPACT_ROW_HEIGHT,
                     ))
-                    .accessibility_label(format!("{}, {}", item.name, main.label()))
+                    .accessibility_label(format!(
+                        "{}, {}",
+                        item.name,
+                        if self.is_auto_type() {
+                            "Review Auto-Type"
+                        } else {
+                            main.label()
+                        }
+                    ))
                     .copied(copied)
                     .trailing(div().flex().items_center().children(actions))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1185,9 +1328,12 @@ impl QuickPanel {
             .target()
             .and_then(|row| self.item(row))
             .map(|item| item.kind);
-        let hint = hint(self.pointed, selected).map(|(label, keys)| {
-            motion::replace(SharedString::from(label), key_hint(label, keys, cx))
-        });
+        let hint = if self.is_auto_type() {
+            selected.map(|_| ("Review Auto-Type", Some("enter")))
+        } else {
+            hint(self.pointed, selected)
+        }
+        .map(|(label, keys)| motion::replace(SharedString::from(label), key_hint(label, keys, cx)));
         div()
             .flex_none()
             .h(px(22.))
@@ -1298,19 +1444,22 @@ impl QuickPanel {
         .into_any_element()
     }
 
-    /// The account is locked: unlock it in the main window, or with Touch
-    /// ID here.
+    /// The account is locked: unlock it with its PIN here, with Touch ID
+    /// here, or in the main window with its master password.
     fn render_locked(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let account = self.account.clone();
         let touch_id = account
             .as_ref()
             .is_some_and(|account| account.touch_id_ready);
+        let with_pin = account.as_ref().is_some_and(|account| {
+            account.state == LockState::Locked && crate::pin::covers(&account.id, cx)
+        });
         let name = account
             .as_ref()
             .map(|account| accounts::display_name(account, cx));
         let unlock = button("panel-unlock")
             .label("Unlock…")
-            .style(if touch_id {
+            .style(if touch_id || with_pin {
                 ButtonStyle::Normal
             } else {
                 ButtonStyle::Primary
@@ -1324,6 +1473,35 @@ impl QuickPanel {
                 .busy(self.unlocking)
                 .on_click(cx.listener(|this, _, _, cx| this.unlock_with_touch_id(cx)))
         });
+        // The PIN unlocks the account here, without the main window: its
+        // field has the keyboard, and Return submits it.
+        let field = with_pin.then(|| {
+            let field = text_field("panel-pin", &self.pin, "PIN").trailing(
+                button("panel-pin-unlock")
+                    .icon(IconName::ArrowRight)
+                    .style(ButtonStyle::Primary)
+                    .size(px(28.))
+                    .busy(self.pin_busy)
+                    .accessibility_label("Unlock")
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_pin(window, cx))),
+            );
+            div()
+                .debug_selector(|| "panel-pin-field".into())
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(field)
+                // The message has a line of its own, so that it moves
+                // nothing when it appears.
+                .child(
+                    div()
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .children(self.pin_problem.clone().map(|problem| field_error(problem, cx))),
+                )
+        });
         message(
             IconName::Lock,
             "Your vault is locked",
@@ -1333,6 +1511,7 @@ impl QuickPanel {
                 .flex_col()
                 .items_center()
                 .gap(px(8.))
+                .children(field)
                 .children(touch_id)
                 .child(unlock),
             cx,
@@ -1675,6 +1854,10 @@ impl Focusable for QuickPanel {
 
 impl Render for QuickPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        if self.is_auto_type() {
+            return chrome::window_frame(self.render_auto_type(window, cx), window, cx);
+        }
         let tab = match self.tab {
             Tab::Passwords => self.render_passwords(window, cx),
             // Room at the sides for the buttons' shadows, which the
@@ -1934,5 +2117,121 @@ mod tests {
         assert_eq!(corner.y, px(800.) - SIZE.height - margin);
         let start = keep_on(point(px(1900.), px(-20.)), display, margin);
         assert_eq!(start, point(px(1928.), px(8.)));
+    }
+}
+
+/// The menu bar panel unlocks a locked account with its PIN in place,
+/// without the main window: a wrong PIN empties the field and says so,
+/// and the right one unlocks it.
+#[cfg(all(test, feature = "headless-tests"))]
+mod locked_pin_tests {
+    use super::*;
+    use rbw_desktop_core::{Backend as _, FakeBackend, PinStore};
+
+    fn rand_suffix() -> String {
+        format!(
+            "{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    }
+
+    #[test]
+    fn the_panel_unlocks_a_locked_account_with_its_pin() {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        let id = fake.accounts().unwrap()[0].id.clone();
+        fake.unlock_now(&id);
+        let dir =
+            std::env::temp_dir().join(format!("rbw-desktop-panel-pin-{}", rand_suffix()));
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            rbw_desktop_ui::init(cx);
+            crate::backend::init(fake.clone(), cx);
+            crate::clipboard::init(cx);
+            crate::icons::init(cx);
+            crate::preferences::init(cx);
+            crate::vault_cache::init(cx);
+            crate::accounts::init(cx);
+            crate::vault::init(cx);
+            crate::panel::init(cx);
+            crate::pin::use_store(PinStore::new(&dir), cx);
+        });
+        cx.run_until_parked();
+        // The PIN joins the account while it is unlocked.
+        let loaded = cx.update(|cx| {
+            !matches!(
+                Accounts::global(cx).read(cx).load(),
+                crate::backend::Load::Loading
+            )
+        });
+        assert!(loaded, "the account list must load first");
+        let outcome = cx.update(|cx| crate::pin::set(Secret::new("123456"), cx));
+        cx.run_until_parked();
+        let _ = outcome;
+        assert!(
+            cx.update(|cx| crate::pin::covers(&id, cx)),
+            "the PIN must cover the account"
+        );
+        // Locked, keeping its session, as locking with the PIN does.
+        fake.lock_keeping_session(&id).unwrap();
+        cx.update(|cx| crate::accounts::refresh(cx));
+        cx.run_until_parked();
+
+        let mut panel = None;
+        let (_root, panel_cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| QuickPanel::new(window, cx));
+            panel = Some(view.clone());
+            gpui::base::Root::new(view, window, cx)
+        });
+        panel_cx.run_until_parked();
+        // The locked account's PIN field has the keyboard.
+        panel_cx.update(|window, cx| {
+            use gpui::Focusable as _;
+            let focused = panel
+                .clone()
+                .unwrap()
+                .read(cx)
+                .pin
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            assert!(focused, "the PIN field must take the keyboard");
+        });
+
+        // A wrong PIN empties the field and says how many tries are left.
+        panel_cx.simulate_keystrokes("9 9 9 9 9 9 enter");
+        panel_cx.run_until_parked();
+        let (value, problem) = panel_cx.update(|_, cx| {
+            let panel = panel.clone().unwrap().read(cx);
+            (
+                panel.pin.read(cx).value().to_string(),
+                panel.pin_problem.clone(),
+            )
+        });
+        assert!(value.is_empty(), "a wrong PIN must empty the field");
+        assert_eq!(
+            problem.as_deref(),
+            Some("Incorrect PIN. 4 tries left.".as_ref()),
+        );
+        assert_eq!(
+            fake.accounts().unwrap().into_iter().find(|a| a.id == id).unwrap().state,
+            LockState::Locked
+        );
+
+        // The right PIN unlocks it, in the panel, without the main window.
+        panel_cx.simulate_keystrokes("1 2 3 4 5 6 enter");
+        panel_cx.run_until_parked();
+        assert_eq!(
+            fake.accounts().unwrap().into_iter().find(|a| a.id == id).unwrap().state,
+            LockState::Unlocked
+        );
+        let value = panel_cx.update(|_, cx| {
+            panel.clone().unwrap().read(cx).pin.read(cx).value().to_string()
+        });
+        assert!(value.is_empty(), "the field empties after unlocking");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

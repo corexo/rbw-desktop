@@ -6,7 +6,10 @@ use gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Task, Window,
     div, px,
 };
-use rbw_desktop_core::{Account, Error, Folder, FolderId, ItemId, LockState, TransferMode};
+use rbw_desktop_core::{
+    Account, Error, Folder, FolderId, ItemId, LockState, TransferMode, TransferSelection,
+    TransferSnapshot,
+};
 use rbw_desktop_ui::{ActiveTheme as _, ButtonStyle, Select, Selected, button};
 
 #[derive(Clone)]
@@ -31,63 +34,17 @@ fn same_owner(expected: &Account, current: &Account) -> bool {
 }
 
 fn available(expected: &Account, cx: &App) -> bool {
-    Accounts::global(cx)
-        .read(cx)
-        .get(&expected.id)
-        .is_some_and(|current| {
-            current.state == LockState::Unlocked && same_owner(expected, current)
-        })
-}
-
-fn current_source(
-    backend: &dyn rbw_desktop_core::Backend,
-    expected: &Account,
-    source: &Source,
-) -> rbw_desktop_core::Result<(Account, Source)> {
-    let owner = backend.account(&expected.id)?;
-    if owner.state != LockState::Unlocked || !same_owner(expected, &owner) {
-        return Err(Error::Conflict);
-    }
-    let source = match source {
-        Source::Item(id, _) => {
-            let item = backend
-                .items(&owner.id)?
-                .into_iter()
-                .find(|item| item.id == *id)
-                .ok_or(Error::NotFound)?;
-            if !item.editable || item.organization.is_some() {
-                return Err(Error::ReadOnly);
-            }
-            if item.reprompt {
-                return Err(Error::RepromptRequired);
-            }
-            Source::Item(item.id, item.name)
-        }
-        Source::Folder(folder) => Source::Folder(
-            backend
-                .folders(&owner.id)?
-                .into_iter()
-                .find(|f| f.id == folder.id)
-                .ok_or(Error::NotFound)?,
-        ),
-    };
-    let current = backend.account(&owner.id)?;
-    if !same_owner(&owner, &current)
-        || current.state != LockState::Unlocked
-        || owner.last_sync != current.last_sync
-    {
-        return Err(Error::Conflict);
-    }
-    Ok((current, source))
+    !crate::accounts::signing_out(&expected.id, cx)
+        && crate::accounts::is_unlocked_profile(expected, cx)
 }
 
 struct Closed;
 struct TransferForm {
     owner: Account,
     source: Source,
-    source_ready: bool,
+    snapshot: Option<TransferSnapshot>,
     candidates: Vec<Account>,
-    mode_choice: Entity<Select>,
+    mode_choice: Option<Entity<Select>>,
     account_choice: Entity<Select>,
     folder_choice: Entity<Select>,
     folders: Option<Vec<Folder>>,
@@ -133,9 +90,12 @@ impl VaultView {
 
 impl TransferForm {
     fn new(owner: Account, source: Source, accounts: &[Account], cx: &mut Context<Self>) -> Self {
-        let mode_choice = cx.new(|cx| Select::new("Operation", ["Copy", "Move"], 0, cx));
-        cx.subscribe(&mode_choice, |_, _, _: &Selected, cx| cx.notify())
-            .detach();
+        let mode_choice = backend::supports_account_move(cx).then(|| {
+            let choice = cx.new(|cx| Select::new("Operation", ["Copy", "Move"], 0, cx));
+            cx.subscribe(&choice, |_, _, _: &Selected, cx| cx.notify())
+                .detach();
+            choice
+        });
         let account_choice =
             cx.new(|cx| Select::new("Destination account", ["Choose an account"], 0, cx));
         let folder_choice =
@@ -156,13 +116,22 @@ impl TransferForm {
         let requested_source = source.clone();
         backend::request(
             cx,
-            move |backend| current_source(backend, &requested_owner, &requested_source),
+            move |backend| {
+                let selection = match &requested_source {
+                    Source::Item(id, _) => TransferSelection::Item(&id.0),
+                    Source::Folder(folder) => TransferSelection::Folder(&folder.id.0),
+                };
+                backend.prepare_transfer(&requested_owner, selection)
+            },
             |form, result, cx| {
                 match result {
-                    Ok((owner, source)) => {
-                        form.owner = owner;
-                        form.source = source;
-                        form.source_ready = true;
+                    Ok(snapshot) => {
+                        form.owner = snapshot.owner.clone();
+                        match &mut form.source {
+                            Source::Item(_, name) => *name = snapshot.name.clone(),
+                            Source::Folder(folder) => folder.name = snapshot.name.clone(),
+                        }
+                        form.snapshot = Some(snapshot);
                     }
                     Err(error) => form.message = Some(backend::describe(&error)),
                 }
@@ -173,7 +142,7 @@ impl TransferForm {
         let mut form = Self {
             owner,
             source,
-            source_ready: false,
+            snapshot: None,
             candidates: Vec::new(),
             mode_choice,
             account_choice,
@@ -241,7 +210,9 @@ impl TransferForm {
         {
             self.read = backend::request(
                 cx,
-                move |backend| backend.folders(&target.id),
+                move |backend| crate::accounts::read_from_unlocked_profile(
+                    backend, &target, |id| backend.folders(id),
+                ),
                 |form, result, cx| {
                     match result {
                         Ok(mut folders) => {
@@ -276,7 +247,11 @@ impl TransferForm {
     }
 
     fn mode(&self, cx: &App) -> TransferMode {
-        if self.mode_choice.read(cx).selected() == 1 {
+        if self
+            .mode_choice
+            .as_ref()
+            .is_some_and(|choice| choice.read(cx).selected() == 1)
+        {
             TransferMode::Move
         } else {
             TransferMode::Copy
@@ -290,33 +265,30 @@ impl TransferForm {
         let Some(folder) = self.folder(cx) else {
             return;
         };
-        if !self.source_ready
-            || self.busy
-            || self.completed
-            || !available(&self.owner, cx)
-            || !available(&target, cx)
-        {
+        let Some(snapshot) = self.snapshot.clone() else {
+            return;
+        };
+        if self.busy || self.completed || !available(&self.owner, cx) || !available(&target, cx) {
             return;
         }
         self.busy = true;
         self.message = None;
         let source = self.source.clone();
-        let owner = self.owner.clone();
         let target_id = target.id.clone();
-        let source_id = owner.id.clone();
+        let source_id = self.owner.id.clone();
         let mode = self.mode(cx);
         let write = backend::call(cx, move |backend| match source {
             Source::Item(id, _) => backend
-                .transfer_item_between_accounts(mode, &owner, &id, &target, folder.as_ref())
+                .transfer_item_between_accounts(mode, &snapshot, &id, &target, folder.as_ref())
                 .map(|_| ()),
             Source::Folder(folder) => backend
-                .transfer_folder_between_accounts(mode, &owner, &folder.id, &target)
+                .transfer_folder_between_accounts(mode, &snapshot, &folder.id, &target)
                 .map(|_| ()),
         });
         cx.spawn(async move |form, cx| {
             let result = write.await;
             cx.update(|cx| {
-                if result.is_ok() {
+                if result.is_ok() || result == Err(Error::TransferUnverified) {
                     vault_cache::invalidate(&target_id, cx);
                     if mode == TransferMode::Move {
                         vault_cache::invalidate(&source_id, cx);
@@ -325,7 +297,7 @@ impl TransferForm {
                 }
                 form.update(cx, |form, cx| {
                     form.busy = false;
-                    form.completed = result.is_ok();
+                    form.completed = result.is_ok() || result == Err(Error::TransferUnverified);
                     form.message = Some(match result {
                         Ok(()) if mode == TransferMode::Move => "Move complete.",
                         Ok(()) => "Copy complete. The original remains in its account.",
@@ -371,7 +343,7 @@ impl Render for TransferForm {
                         Source::Folder(_) => "Transfer folder",
                     }),
             );
-        if !owner_valid || !self.source_ready {
+        if !owner_valid || self.snapshot.is_none() {
             let problem = if owner_valid {
                 self.message.unwrap_or("Loading source…")
             } else {
@@ -394,9 +366,18 @@ impl Render for TransferForm {
                 ));
             }
         } else {
+            if let Some(choice) = &self.mode_choice {
+                content = content.child("Operation").child(choice.clone());
+            } else {
+                content =
+                    content.child("Copy only. This server cannot safely remove the original.");
+            }
+            if let Source::Folder(_) = self.source
+                && let Some(snapshot) = &self.snapshot
+            {
+                content = content.child(format!("Directly assigned items: {}", snapshot.count));
+            }
             content = content
-                .child("Operation")
-                .child(self.mode_choice.clone())
                 .child("Destination account")
                 .child(self.account_choice.clone());
             if target_valid && matches!(self.source, Source::Item(..)) {
@@ -527,7 +508,7 @@ mod tests {
             let view = form.read(cx);
             assert_eq!(view.candidates.len(), 2);
             assert_eq!(view.destination(cx).unwrap().id, accounts[0]);
-            let mode = view.mode_choice.clone();
+            let mode = view.mode_choice.clone().unwrap();
             let account = view.account_choice.clone();
             let target = view
                 .candidates

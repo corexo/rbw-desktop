@@ -706,27 +706,82 @@ impl Backend for FakeBackend {
         true
     }
 
+    fn supports_account_move(&self) -> bool {
+        true
+    }
+
+    fn prepare_transfer(
+        &self,
+        owner: &Account,
+        selection: crate::TransferSelection<'_>,
+    ) -> Result<crate::TransferSnapshot> {
+        let current = self.account(&owner.id)?;
+        if current.state != LockState::Unlocked
+            || current.email != owner.email
+            || current.server != owner.server
+        {
+            return Err(Error::Conflict);
+        }
+        let items = self.items(&owner.id)?;
+        let (name, count) = match selection {
+            crate::TransferSelection::Item(id) => {
+                let item = items
+                    .into_iter()
+                    .find(|i| i.id.0 == id)
+                    .ok_or(Error::NotFound)?;
+                if !item.editable || item.organization.is_some() {
+                    return Err(Error::ReadOnly);
+                }
+                if item.reprompt {
+                    return Err(Error::RepromptRequired);
+                }
+                (item.name, 1)
+            }
+            crate::TransferSelection::Folder(id) => {
+                let folder = self
+                    .folders(&owner.id)?
+                    .into_iter()
+                    .find(|f| f.id.0 == id)
+                    .ok_or(Error::NotFound)?;
+                let count = items
+                    .iter()
+                    .filter(|i| i.folder.as_ref() == Some(&folder.id))
+                    .count();
+                (folder.name, count)
+            }
+        };
+        if self.account(&owner.id)? != current {
+            return Err(Error::Conflict);
+        }
+        Ok(crate::TransferSnapshot {
+            owner: current,
+            name,
+            count,
+            revision: None,
+        })
+    }
+
     fn transfer_item_between_accounts(
         &self,
         mode: crate::TransferMode,
-        source: &Account,
+        source: &crate::TransferSnapshot,
         item: &ItemId,
         destination: &Account,
         folder: Option<&FolderId>,
     ) -> Result<ItemSummary> {
         self.online(Operation::TransferBetweenAccounts)?
-            .transfer_item(mode, source, item, destination, folder)
+            .transfer_item(mode, &source.owner, item, destination, folder)
     }
 
     fn transfer_folder_between_accounts(
         &self,
         mode: crate::TransferMode,
-        source: &Account,
+        source: &crate::TransferSnapshot,
         folder: &FolderId,
         destination: &Account,
     ) -> Result<Folder> {
         self.online(Operation::TransferBetweenAccounts)?
-            .transfer_folder(mode, source, folder, destination)
+            .transfer_folder(mode, &source.owner, folder, destination)
     }
 
     fn accounts(&self) -> Result<Vec<Account>> {

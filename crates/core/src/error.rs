@@ -52,6 +52,8 @@ pub enum Error {
     AccountExists(AccountId),
     #[error("this backend cannot transfer complete records between accounts")]
     TransferUnavailable,
+    #[error("destination copy could not be verified and may be incomplete")]
+    TransferUnverified,
     #[error("a folder with this name already exists in the destination account")]
     FolderExists,
     #[error("no such item or folder")]
@@ -80,6 +82,8 @@ pub enum Error {
     Server(String),
     #[error("rbw took too long to answer")]
     Timeout,
+    #[error("the running rbw-agent lacks a required capability")]
+    AgentIncompatible,
     #[error("rbw is not installed")]
     RbwNotFound,
     #[error("rbw {found} is too old; the app needs rbw-ng {required} or later")]

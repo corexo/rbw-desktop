@@ -28,6 +28,40 @@ enum Unlocking {
     TouchId,
 }
 
+/// The outcome of a PIN unlock for `account`: the error it failed with,
+/// the PIN no longer covering it, or success. Shared by the lock screen
+/// and the menu bar panel, which both unlock with the PIN in place.
+pub fn unlock_outcome(
+    result: rbw_desktop_core::Result<Vec<(AccountId, Error)>>,
+    account: &AccountId,
+    covered: bool,
+) -> rbw_desktop_core::Result<()> {
+    result.and_then(|failed| match failed.into_iter().find(|(id, _)| id == account) {
+        Some((_, error)) => Err(error),
+        // dropped out, as its password changed
+        None if !covered => Err(Error::SessionInvalid),
+        None => Ok(()),
+    })
+}
+
+/// What an unlock error says under the field, or nothing when there is
+/// nothing to say. Shared by the lock screen and the menu bar panel.
+pub fn unlock_problem(error: &Error) -> Option<SharedString> {
+    match error {
+        Error::TouchIdCanceled => None,
+        Error::TouchIdUnavailable => {
+            Some("Touch ID can't unlock now. Use your password.".into())
+        }
+        Error::WrongPin { left: 1 } => Some("Incorrect PIN. One try left.".into()),
+        Error::WrongPin { left } => Some(format!("Incorrect PIN. {left} tries left.").into()),
+        Error::NoPin => Some("Too many wrong PINs. Use your master password.".into()),
+        Error::SessionInvalid => {
+            Some("The PIN no longer unlocks this account. Use your master password.".into())
+        }
+        error => Some(backend::describe(error).into()),
+    }
+}
+
 pub struct LockScreen {
     account: Account,
     accounts: Vec<Account>,
@@ -223,15 +257,9 @@ impl LockScreen {
             let result = unlocking.await;
             this.update_in(cx, |this, window, cx| {
                 // the PIN unlocked others, not this one
-                let result = result.and_then(|failed| {
-                    match failed.into_iter().find(|(id, _)| *id == this.account.id) {
-                        Some((_, error)) => Err(error),
-                        // dropped out, as its password changed
-                        None if !pin::covers(&this.account.id, cx) => Err(Error::SessionInvalid),
-                        None => Ok(()),
-                    }
-                });
-                this.answered(result, window, cx);
+                let id = this.account.id.clone();
+                let covered = pin::covers(&id, cx);
+                this.answered(unlock_outcome(result, &id, covered), window, cx);
             })
             .ok();
         });
@@ -317,19 +345,7 @@ impl LockScreen {
     }
 
     fn fail(&mut self, error: &Error, window: &mut Window, cx: &mut Context<Self>) {
-        self.problem = match error {
-            Error::TouchIdCanceled => None,
-            Error::TouchIdUnavailable => {
-                Some("Touch ID can't unlock now. Use your password.".into())
-            }
-            Error::WrongPin { left: 1 } => Some("Incorrect PIN. One try left.".into()),
-            Error::WrongPin { left } => Some(format!("Incorrect PIN. {left} tries left.").into()),
-            Error::NoPin => Some("Too many wrong PINs. Use your master password.".into()),
-            Error::SessionInvalid => {
-                Some("The PIN no longer unlocks this account. Use your master password.".into())
-            }
-            error => Some(backend::describe(error).into()),
-        };
+        self.problem = unlock_problem(error);
         if matches!(error, Error::NoPin | Error::SessionInvalid) && self.use_pin {
             self.use_pin = false;
             self.password
@@ -506,5 +522,55 @@ impl Render for LockScreen {
             .children(switch)
             .children(switcher);
         chrome::plain_screen("lock", content, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_unlock_names_the_account_it_failed_for() {
+        let account = AccountId::new("a");
+        let other = AccountId::new("b");
+        // Success for the account, though another failed.
+        assert!(unlock_outcome(Ok(vec![(other, Error::Locked)]), &account, true).is_ok());
+        // Its own failure is its error.
+        assert_eq!(
+            unlock_outcome(Ok(vec![(account.clone(), Error::WrongPin { left: 3 })]), &account, true),
+            Err(Error::WrongPin { left: 3 })
+        );
+        // It dropped out of the PIN's coverage.
+        assert_eq!(
+            unlock_outcome(Ok(vec![]), &account, false),
+            Err(Error::SessionInvalid)
+        );
+        // The whole call failed, as on too many wrong PINs.
+        assert_eq!(
+            unlock_outcome(Err(Error::NoPin), &account, true),
+            Err(Error::NoPin)
+        );
+    }
+
+    #[test]
+    fn an_unlock_error_says_what_to_do_next() {
+        assert_eq!(
+            unlock_problem(&Error::WrongPin { left: 1 }).unwrap(),
+            "Incorrect PIN. One try left."
+        );
+        assert_eq!(
+            unlock_problem(&Error::WrongPin { left: 4 }).unwrap(),
+            "Incorrect PIN. 4 tries left."
+        );
+        assert_eq!(
+            unlock_problem(&Error::NoPin).unwrap(),
+            "Too many wrong PINs. Use your master password."
+        );
+        assert_eq!(
+            unlock_problem(&Error::SessionInvalid).unwrap(),
+            "The PIN no longer unlocks this account. Use your master password."
+        );
+        // A canceled Touch ID says nothing.
+        assert!(unlock_problem(&Error::TouchIdCanceled).is_none());
     }
 }
